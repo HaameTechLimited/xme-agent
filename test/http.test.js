@@ -480,8 +480,8 @@ integration("每轮使用平台和租户配置快照，下一轮读取新版且�
   assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /租户乙口径/);
   assert.deepEqual([...new Set(state.saasPaths.map((path) => path.split("/")[4]))], [tenant]);
 
-  const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE request_id = ?", [last.data.requestId]);
-  assert.deepEqual(rows[0].result.configVersions, { platform: "platform-v1", tenant: "tenant-v1" });
+  const [rows] = await pool.execute("SELECT response_payload FROM xme_agent_turn WHERE request_id = ?", [last.data.requestId]);
+  assert.deepEqual(rows[0].response_payload.configVersions, { platform: "platform-v1", tenant: "tenant-v1" });
 });
 
 integration("租户知识只提供给当轮推理，停用后跨轮和旧会话导入均跳过", async ({ chat, state, pool }) => {
@@ -495,9 +495,9 @@ integration("租户知识只提供给当轮推理，停用后跨轮和旧会话�
   assert.doesNotMatch(promptMessages(state, "test/guard")[0], /蓝鲸入口/);
   const [snapshot] = await pool.query("SELECT entries FROM xme_agent_pi_session");
   assert.equal(snapshot.length, 0);
-  const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE request_id = ?", [first.events.at(-1).data.requestId]);
-  assert.deepEqual(rows[0].result.knowledgeRefs, ["kb-a-1"]);
-  assert.match(rows[0].result.text, /蓝鲸入口/);
+  const [rows] = await pool.execute("SELECT response_payload FROM xme_agent_turn WHERE request_id = ?", [first.events.at(-1).data.requestId]);
+  assert.deepEqual(rows[0].response_payload.knowledgeRefs, ["kb-a-1"]);
+  assert.match(rows[0].response_payload.text, /蓝鲸入口/);
 
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: false };
   state.answerText = "请查看您的帮助页。";

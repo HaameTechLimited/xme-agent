@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS xme_agent_turn (
     client_message_id CHAR(36) NOT NULL,
     question TEXT CHARACTER SET utf8mb4 NOT NULL,
     status VARCHAR(16) NOT NULL,
-    result JSON,
+    response_payload JSON,
     created_at DATETIME(6) NOT NULL,
     UNIQUE KEY uk_turn_request_id (request_id),
     UNIQUE KEY uk_turn_idempotency (customer_id, client_message_id),

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { RequestError } from "./errors.js";
 import { legacyTenantTables } from "./schema.js";
 
-const turnFields = "request_id AS id, conversation_id AS conversationId, question, status, result";
+const turnFields = "request_id AS id, conversation_id AS conversationId, question, status, response_payload AS result";
 
 async function rows(db, sql, params = []) {
   const [result] = await db.execute(sql, params);
@@ -38,7 +38,7 @@ export class AgentStore {
 
   async recoverExpired(db, id, requestId) {
     await rows(db, `
-      UPDATE xme_agent_turn SET status = 'interrupted', result = JSON_OBJECT('code', 'request_interrupted')
+      UPDATE xme_agent_turn SET status = 'interrupted', response_payload = JSON_OBJECT('code', 'request_interrupted')
       WHERE request_id = ? AND status = 'running'
     `, [requestId]);
     await rows(db, `
@@ -143,7 +143,7 @@ export class AgentStore {
         SELECT active_request_id AS active FROM xme_agent_conversation WHERE conversation_id = ? FOR UPDATE
       `, [turn.conversationId]);
       if (conversation.active !== turn.id) return false;
-      await rows(db, `UPDATE xme_agent_turn SET status = ?, result = ? WHERE request_id = ?`, [status, JSON.stringify(result), turn.id]);
+      await rows(db, `UPDATE xme_agent_turn SET status = ?, response_payload = ? WHERE request_id = ?`, [status, JSON.stringify(result), turn.id]);
       if (sessionEntries) {
         const snapshot = JSON.stringify(sessionEntries);
         await rows(db, `
