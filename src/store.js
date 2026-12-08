@@ -34,6 +34,17 @@ export class AgentStore {
     await rows(this.pool, "SELECT conversation_id FROM xme_agent_pi_session LIMIT 0");
   }
 
+  async gatewayToken() {
+    const configs = await rows(this.pool, `
+      SELECT config_value AS token FROM sys_config WHERE config_key = 'sys.internal.agent.service-token'
+    `);
+    const token = configs[0]?.token;
+    if (configs.length !== 1 || typeof token !== "string" || token.length < 32 || /[^!-~]/.test(token)) {
+      throw new RequestError(503, "gateway_token_unconfigured");
+    }
+    return token;
+  }
+
   async recoverExpired(db, id, requestId) {
     await rows(db, `
       UPDATE xme_agent_turn SET status = 'interrupted', response_payload = JSON_OBJECT('code', 'request_interrupted')

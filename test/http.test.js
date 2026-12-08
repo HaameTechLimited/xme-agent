@@ -21,6 +21,9 @@ const settings = {
 const crmSettings = { enabled: true, version: "1", guardRules: "", systemPrompt: "" };
 const tenant = "sandbox-a";
 const customer = "test-customer";
+const gatewayKey = "sys.internal.agent.service-token";
+const gatewaySecret = "gateway-test-1234567890-synthetic-only";
+const xmeTables = ["xme_agent_pi_session", "xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"];
 const expectedTools = [
   "get_wallets", "get_trading_accounts", "get_trading_details", "get_fund_audit_records",
   "get_payment_orders", "get_fund_flows", "get_messages_and_announcements", "get_user_profile",
@@ -70,7 +73,8 @@ function events(text) {
 async function fixture(t) {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test", "Requires a dedicated xme_agent_test database");
   const pool = createPool({ uri: databaseUrl, connectionLimit: 8 });
-  for (const table of ["xme_agent_pi_session", "xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"]) {
+  await pool.execute("UPDATE sys_config SET config_value = ? WHERE config_key = ?", [gatewaySecret, gatewayKey]);
+  for (const table of xmeTables) {
     await pool.query(`DELETE FROM ${table}`);
   }
   const state = {
@@ -178,21 +182,21 @@ async function fixture(t) {
     saasTenantId: tenant, crmUrl: baseUrl, crmToken: "crm-token", saasUrl: baseUrl, saasToken: "saas-token",
   });
   const runtime = { store, router, upstreams };
-  const newServer = () => createHttpServer({
-    store, gatewayToken: "gateway-test",
+  const newServer = async () => createHttpServer({
+    store, gatewayToken: await store.gatewayToken(),
     turns: createTurnService({ ...runtime, router: createOpenRouter(baseUrl + "/api/v1", "test-key") }),
   });
-  let server = newServer();
+  let server = await newServer();
   let serviceUrl = await listen(server);
   t.after(async () => {
     await Promise.all([new Promise((resolve) => server.close(resolve)), new Promise((resolve) => upstream.close(resolve)), pool.end()]);
   });
-  const headers = { Authorization: "Bearer gateway-test", "X-Customer-Id": customer, "Content-Type": "application/json" };
+  const headers = { Authorization: `Bearer ${gatewaySecret}`, "X-Customer-Id": customer, "Content-Type": "application/json" };
   return {
     state, pool, runtime, headers,
     async restart() {
       await new Promise((resolve) => server.close(resolve));
-      server = newServer();
+      server = await newServer();
       serviceUrl = await listen(server);
     },
     get: (path, override = {}) => fetch(serviceUrl + path, { headers: { ...headers, ...override } }),
@@ -209,6 +213,18 @@ const question = (message, conversationId) => ({ clientMessageId: randomUUID(), 
 const modelNames = (state) => state.models.map(({ model }) => model);
 const integration = (name, run) => test(name, async (t) => run(await fixture(t)));
 
+integration("前台网关密钥从租户库读取，重启后使用轮换值", async ({ get, pool, runtime, restart }) => {
+  const path = "/internal/agent/conversations";
+  assert.equal((await get(path)).status, 200);
+  await pool.execute("UPDATE sys_config SET config_value = '' WHERE config_key = ?", [gatewayKey]);
+  await assert.rejects(runtime.store.gatewayToken(), { code: "gateway_token_unconfigured" });
+  const next = "next-gateway-test-1234567890-synthetic-only";
+  await pool.execute("UPDATE sys_config SET config_value = ? WHERE config_key = ?", [next, gatewayKey]);
+  await restart();
+  assert.equal((await get(path)).status, 401);
+  assert.equal((await get(path, { Authorization: `Bearer ${next}` })).status, 200);
+});
+
 async function assertSchema(db) {
   const [[schema]] = await db.query(`
     SELECT DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation
@@ -216,19 +232,21 @@ async function assertSchema(db) {
   `);
   assert.deepEqual(schema, { charset: "utf8mb3", collation: "utf8mb3_general_ci" });
   const [tables] = await db.query(`
-    SELECT TABLE_COLLATION AS collation FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
-  `);
-  assert.equal(tables.length, 5);
+    SELECT TABLE_COLLATION AS collation FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?)
+  `, [xmeTables]);
+  assert.equal(tables.length, xmeTables.length);
   assert(tables.every(({ collation }) => collation === "utf8mb3_general_ci"));
   const [primaryKeys] = await db.query(`
     SELECT COLUMN_TYPE AS type, EXTRA AS extra FROM information_schema.COLUMNS
-    WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'id' AND COLUMN_KEY = 'PRI'
-  `);
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?) AND COLUMN_NAME = 'id' AND COLUMN_KEY = 'PRI'
+  `, [xmeTables]);
   assert.equal(primaryKeys.length, tables.length);
   assert(primaryKeys.every(({ type, extra }) => type === "bigint unsigned" && extra === "auto_increment"));
   const [foreignKeys] = await db.query(`
-    SELECT CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE()
-  `);
+    SELECT CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
+    WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME IN (?)
+  `, [xmeTables]);
   assert.deepEqual(foreignKeys, []);
 }
 

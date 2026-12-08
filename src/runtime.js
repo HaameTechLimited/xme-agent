@@ -16,7 +16,6 @@ function deploymentBinding(environment = process.env) {
 
 export function createRuntime(environment = process.env) {
   const config = {
-    gatewayToken: required(environment, "GATEWAY_TOKEN"),
     ...deploymentBinding(environment),
     crmUrl: required(environment, "CRM_ADAPTER_URL"),
     crmToken: required(environment, "CRM_ADAPTER_TOKEN"),
