@@ -8,7 +8,7 @@ function required(environment, name) {
   return environment[name];
 }
 
-export function deploymentBinding(environment = process.env) {
+function deploymentBinding(environment = process.env) {
   const saasTenantId = required(environment, "SAAS_TENANT_ID");
   if (!/^[A-Za-z0-9._:-]{1,64}$/.test(saasTenantId)) throw new Error("Invalid SAAS_TENANT_ID");
   return { saasTenantId, databaseUrl: required(environment, "DATABASE_URL") };

@@ -8,7 +8,6 @@
   },
   "scripts": {
     "start": "node src/main.js",
-    "migrate": "node src/migrate.js",
     "test": "node --test test/*.test.js",
     "reconcile": "node src/reconcile.js"
   },

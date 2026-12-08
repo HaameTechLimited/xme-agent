@@ -9,7 +9,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createHttpServer } from "../src/http.js";
 import { createOpenRouter, reconcileAttempts } from "../src/models.js";
 import { AgentStore } from "../src/store.js";
-import { legacyTenantTables, migrateSchema } from "../src/schema.js";
+import { legacyTenantTables } from "../src/schema.js";
 import { createTurnService } from "../src/turn.js";
 import { createUpstreams } from "../src/upstreams.js";
 
@@ -64,10 +64,25 @@ function events(text) {
   });
 }
 
+async function applySchema(db, expectedTenant = null) {
+  const sql = await readFile(new URL("../sql/001-initial.sql", import.meta.url), "utf8");
+  const [prelude, body] = sql.split("\nDELIMITER $$\n");
+  const [procedure, invocation] = body.split("$$\nDELIMITER ;\n");
+  await db.execute("SET @xme_saas_tenant_id = ?", [expectedTenant]);
+  await db.query(prelude);
+  await db.query(procedure);
+  await db.query(invocation);
+}
+
 async function fixture(t) {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test", "Requires a dedicated xme_agent_test database");
   const pool = createPool({ uri: databaseUrl, multipleStatements: true, connectionLimit: 8 });
-  await pool.query(await readFile(new URL("../sql/001-initial.sql", import.meta.url), "utf8"));
+  const connection = await pool.getConnection();
+  try {
+    await applySchema(connection);
+  } finally {
+    connection.release();
+  }
   for (const table of ["xme_agent_pi_session", "xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"]) {
     await pool.query(`DELETE FROM ${table}`);
   }
@@ -583,7 +598,7 @@ integration("旧库升级先核验全部租户，再保留会话、幂等键及�
     `);
     await assert.rejects(runtime.store.ready(), /xme_agent_schema_requires_migration/);
     await db.query("UPDATE xme_agent_model_attempt SET tenant_id = 'sandbox-b'");
-    await assert.rejects(migrateSchema(db, tenant), /xme_agent_tenant_mismatch: xme_agent_model_attempt/);
+    await assert.rejects(applySchema(db, tenant), /xme_agent_tenant_mismatch: xme_agent_model_attempt/);
     assert.equal((await legacyTenantTables(db)).length, 4);
 
     await db.query("UPDATE xme_agent_model_attempt SET tenant_id = 'sandbox-a'");
@@ -591,8 +606,8 @@ integration("旧库升级先核验全部租户，再保留会话、幂等键及�
     const attemptId = attempts[0].id;
     await db.execute("UPDATE xme_agent_model_attempt SET charged_at = NULL WHERE id = ?", [attemptId]);
 
-    await migrateSchema(db, tenant);
-    await migrateSchema(db, tenant);
+    await applySchema(db, tenant);
+    await applySchema(db, tenant);
     assert.equal((await legacyTenantTables(db)).length, 0);
     await assertSchemaDefaults(db);
     await runtime.store.ready();
