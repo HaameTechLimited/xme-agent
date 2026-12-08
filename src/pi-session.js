@@ -61,7 +61,7 @@ export async function openPiSession({ modelRun, modelRuntime, entries, history, 
       appendTextTurn(sessionManager, turn.question, turn.result.text, modelRun.firstModel);
     }
   }
-  const safeBase = restricted ? snapshot(sessionManager) : undefined;
+  const safeBase = snapshot(sessionManager);
 
   const settingsManager = SettingsManager.inMemory({
     compaction: { enabled: true, reserveTokens: 4096, keepRecentTokens: 8192 },
@@ -100,7 +100,7 @@ export async function openPiSession({ modelRun, modelRuntime, entries, history, 
     session, unsubscribe,
     get checkpoint() { return checkpoint; },
     snapshot() {
-      if (!restricted) return snapshot(sessionManager);
+      if (!restricted()) return snapshot(sessionManager);
       const safe = SessionManager.inMemory(cwd, undefined, [...(checkpoint ?? safeBase)]);
       appendTextTurn(safe, "上一轮是一次受限查询。", "上一轮的详细内容未保留，需要时请重新查询。", modelRun.firstModel);
       return snapshot(safe);

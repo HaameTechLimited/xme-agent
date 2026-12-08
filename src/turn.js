@@ -13,7 +13,7 @@ async function generate({ question, history, entries, modelRun, router, config, 
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
     prepareReasoning: (context) => addKnowledge(context, knowledge),
-    restricted: tools.usesPrivateData || knowledge.length > 0,
+    restricted: () => tools.usesPrivateData || knowledge.length > 0,
   });
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
@@ -95,8 +95,8 @@ export function createTurnService({ store, upstreams, router }) {
           status = "blocked";
           result = { text: "这条请求无法处理，请换个问题。" };
         } else {
-          const fetchBalances = (kind, scopedSignal = signal) => upstreams.balances(subject, kind, scopedSignal);
-          const tools = createTurnTools({ question, config, fetchBalances, signal });
+          const fetchTool = (name, args, scopedSignal) => upstreams.clientTool(subject, name, args, scopedSignal);
+          const tools = createTurnTools({ question, config, fetchTool, signal });
           result = await tools.directReply(previous);
           if (!result) {
             const [entries, knowledge] = await Promise.all([
@@ -125,7 +125,8 @@ export function createTurnService({ store, upstreams, router }) {
       if (!await store.finish(turn, status, { ...reply, configVersions }, sessionEntries)) {
         return { ...turn, status: "interrupted", result: { code: "request_interrupted" }, streamed: emitted.length > 0 };
       }
-      return { ...turn, status, result: reply, streamed: emitted.length > 0 };
+      const streamed = emitted.length > 0 && !reply.references?.some(({ tool }) => tool);
+      return { ...turn, status, result: reply, streamed };
     },
 
     async history(subject, conversationId, signal) {

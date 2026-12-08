@@ -11,21 +11,47 @@ const balanceShortcut = /^(?:(?:(?:交易)?账户|账号|钱包)?余额|(?:(?:ac
 const followUpWords = /这(?:个|一)?|那(?:个|一)?|\bit\b|\bthat\b/i;
 const accountSuffix = /(?:尾号|ending in)\s*[:：]?\s*(\d{4})(?!\d)/i;
 
-const comparisonTool = {
-  name: "get_balance_summary",
-  label: "查询本人余额摘要",
-  description: "读取本人可见的钱包或交易账户余额。如果已知尾号或币种，使用对应筛选条件。",
-  parameters: {
-    type: "object",
-    properties: {
-      kind: { enum: ["trading", "wallet"] },
-      suffix: { type: "string", pattern: "^\\d{1,4}$" },
-      currency: { type: "string", pattern: "^[A-Z0-9]{2,12}$" },
-    },
-    required: ["kind"],
-    additionalProperties: false,
-  },
+const string = { type: "string" };
+const integer = { type: "integer" };
+const choice = (...values) => ({ enum: values, default: values[0] });
+const page = { pageNum: { ...integer, minimum: 1, default: 1 }, pageSize: { ...integer, minimum: 1, maximum: 100, default: 20 } };
+const dates = {
+  startTime: { ...string, description: "yyyy-MM-dd HH:mm:ss，和 endTime 成对传入" },
+  endTime: { ...string, description: "yyyy-MM-dd HH:mm:ss，和 startTime 成对传入" },
 };
+const WALLET = "get_wallets";
+const TRADING = "get_trading_accounts";
+const clientTools = [
+  [WALLET, "查询本人钱包列表和各币种余额，返回钱包 ID。"],
+  [TRADING, "查询本人交易账户列表、余额和净值，返回账户 ID。"],
+  ["get_trading_details", "查询本人账户的历史成交、持仓或挂单。history 使用平台时间并传入起止时间，positions 和 pending 仅支持 MT4/MT5。",
+    { ...page, ...dates, accountId: string, type: choice("history", "positions", "pending") }, ["accountId"]],
+  ["get_fund_audit_records", "查询本人的入金、出金或内部转账审核记录，时间使用 CRM 时区。",
+    { ...page, ...dates, type: choice("deposit", "withdraw", "transfer"), status: integer }, ["type"]],
+  ["get_payment_orders", "查询本人的支付订单记录，时间使用 CRM 时区。",
+    { ...page, ...dates, status: integer, orderId: string }],
+  ["get_fund_flows", "查询本人的钱包或交易账户流水。trading 必须带账户 ID，wallet 可按钱包 ID 筛选。钱包使用 CRM 时区，交易使用交易平台时间。",
+    { ...page, ...dates, type: choice("wallet", "trading"), walletId: string, accountId: string }, ["type"]],
+  ["get_messages_and_announcements", "只读查询本人的站内信和可见公告。",
+    { ...page, type: choice("messages", "announcements"), isRead: { ...integer, enum: [0, 1] }, language: string }],
+  ["get_user_profile", "查询本人脱敏资料及登录活动。", page],
+].map(([name, description, properties = {}, required = []]) => ({
+  name, label: name, description, parameters: { type: "object", properties, required, additionalProperties: false },
+}));
+const clientToolNames = new Set(clientTools.map(({ name }) => name));
+
+export function isClientTool(name) {
+  return clientToolNames.has(name);
+}
+
+export function resultIds(data) {
+  const rows = Array.isArray(data) ? data : data?.rows ?? [];
+  return rows.flatMap(({ id, ticket, deal, positionId }) => {
+    if (id != null) return [String(id)];
+    if (ticket != null || deal != null || positionId != null) return [JSON.stringify([ticket, deal, positionId])];
+    return [];
+  });
+}
 
 function visibleBalance({ suffix, currency, balance, dataTime }) {
   return { suffix, currency, balance, dataTime };
@@ -43,14 +69,20 @@ function balanceIntent(question) {
   return null;
 }
 
-async function directBalance(question, previous, fetchBalances) {
+async function directBalance(question, previous, fetchBalances, enabled) {
   const wallet = walletWords.test(question);
   const trading = tradingWords.test(question);
   const usePrevious = previous && followUpWords.test(question) && !accountSuffix.test(question)
     && (!wallet || previous.kind === "wallet") && (!trading || previous.kind === "trading");
   const kind = usePrevious ? previous.kind : wallet === trading ? null : wallet ? "wallet" : "trading";
+  if ((!enabled(WALLET) && !enabled(TRADING)) || (kind && !enabled(kind === "wallet" ? WALLET : TRADING))) {
+    return { text: "当前未开放此项查询。" };
+  }
   if (!kind) {
-    return { card: { type: "clarification", options: ["查询我的钱包余额", "查询我的交易账户余额"] } };
+    const options = [];
+    if (enabled(WALLET)) options.push("查询我的钱包余额");
+    if (enabled(TRADING)) options.push("查询我的交易账户余额");
+    return { card: { type: "clarification", options } };
   }
   let matches = await fetchBalances(kind);
   const suffix = question.match(accountSuffix)?.[1];
@@ -86,46 +118,48 @@ async function directBalance(question, previous, fetchBalances) {
   };
 }
 
-function createBalanceTool({ fetchBalances, signal, references, onFailure }) {
-  return {
-    ...comparisonTool,
-    async execute(_callId, { kind, suffix, currency }, toolSignal) {
+const accountFields = new Set(["account", "inAccount", "outAccount"]);
+
+export function createTurnTools({ question, config, fetchTool, signal }) {
+  const enabled = (name) => [config.platform, config.tenant].every(({ toolNames }) => toolNames?.includes(name) ?? true);
+  const references = new Map();
+  let failure;
+  let usedPrivateData = false;
+  const definitions = clientTools.filter(({ name }) => enabled(name)).map((tool) => ({
+    ...tool,
+    async execute(_callId, args, toolSignal) {
+      usedPrivateData = true;
+      const parameters = Object.fromEntries(Object.entries(args).filter(([, value]) => value != null));
       try {
         const scopedSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
-        const matches = (await fetchBalances(kind, scopedSignal)).filter((account) =>
-          (!suffix || account.suffix === suffix) && (!currency || account.currency === currency)).slice(0, 12);
-        for (const { ref } of matches) references.set(`${kind}/${ref}`, { kind, ref });
-        return { content: [{ type: "text", text: JSON.stringify(matches.map(visibleBalance)) }], details: {} };
+        const data = await fetchTool(tool.name, parameters, scopedSignal);
+        const key = JSON.stringify([tool.name, parameters]);
+        const ids = [...new Set([...(references.get(key)?.ids ?? []), ...resultIds(data)])];
+        references.set(key, { tool: tool.name, parameters, ids });
+        const content = JSON.stringify(data, (key, value) =>
+          accountFields.has(key) && value != null ? "***" + String(value).slice(-4) : value);
+        return { content: [{ type: "text", text: content }], details: {} };
       } catch (error) {
-        const failure = error instanceof RequestError && error.code !== "crm_unavailable"
-          ? error : new RequestError(503, "crm_balance_unavailable");
-        onFailure(failure);
+        failure ??= error instanceof RequestError ? error : new RequestError(503, "crm_unavailable");
         throw failure;
       }
     },
-  };
-}
+  }));
 
-export function createTurnTools({ question, config, fetchBalances, signal }) {
-  const intent = balanceIntent(question);
-  // Omitted tool lists preserve the balance capability for older configurations.
-  const enabled = [config.platform, config.tenant].every(({ toolNames }) => toolNames?.includes(comparisonTool.name) ?? true);
-  const references = new Map();
-  let failure;
-  const definitions = enabled && intent === "comparison" ? [createBalanceTool({
-    fetchBalances, signal, references, onFailure(error) { failure = error; },
-  })] : [];
+  const fetchBalances = async (kind) => {
+    const data = await fetchTool(kind === "wallet" ? WALLET : TRADING, {}, signal);
+    return data.map(({ id, account, currency, balance, dataTime }) => ({
+      ref: String(id), suffix: account ? String(account).slice(-4) : null, currency, balance, dataTime: dataTime ?? null,
+    }));
+  };
 
   return {
     definitions,
-    usesPrivateData: definitions.length > 0,
+    get usesPrivateData() { return usedPrivateData; },
     get failure() { return failure; },
     get references() { return [...references.values()]; },
-
-    async directReply(previous) {
-      if (!intent) return null;
-      if (!enabled) return { text: "当前未开放此项查询。" };
-      return intent === "direct" ? directBalance(question, previous, fetchBalances) : null;
+    directReply(previous) {
+      return balanceIntent(question) === "direct" ? directBalance(question, previous, fetchBalances, enabled) : null;
     },
   };
 }

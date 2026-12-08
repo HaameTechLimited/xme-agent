@@ -1,6 +1,6 @@
 # XME Agent
 
-XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MySQL。首轮支持只读问答、余额卡片、同会话追问、余额解释、逐次模型用量记录和 Credit 补记。业务数据来自 CRM 内网适配器，权益、模型策略和 Credit 来自 SaaS。客户身份由 CRM 登录网关确认。
+XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MySQL。首轮支持只读问答、余额卡片、同会话追问、余额解释、逐次模型用量记录和 Credit 补记。CRM Client 提供八项只读查询，权益、模型策略和 Credit 来自 SaaS。客户身份由 CRM 登录网关确认。
 
 ## 运行
 
@@ -15,7 +15,7 @@ node --env-file=.env src/main.js
 
 默认监听 `127.0.0.1:8092`。容器可用 `docker build -t xme-agent .` 构建。对话使用 SSE，入口网关需关闭缓冲并允许服务最长 85 秒的单轮处理时间。网关经内网访问服务并负责校验登录、注入客户身份。已完成但尚未扣减的成本，以及带 generation ID 的迟到回执，可用相同环境定期执行 `npm run reconcile`。节点进程收到终止信号后停止接受新连接并等待对话结束。
 
-Pi SDK 负责同会话续接和自动压缩。MySQL 保存裁剪后的会话快照，保留摘要和近期消息。知识和私有工具轮次在快照中保留占位。压缩、守卫和推理均逐次检查余额并计量。同轮工具续跑沿用已成功的模型。明确的余额直查直接返回 CRM 卡片。
+Pi SDK 负责同会话续接和自动压缩。MySQL 保存裁剪后的会话快照，保留摘要和近期消息。知识和私有工具轮次在快照中保留占位。压缩、守卫和推理均逐次检查余额并计量。同轮工具续跑沿用已成功的模型。Pi 默认注册 CRM Client 的八项工具。余额直查复用钱包或交易账户查询，由 XME 直接展示卡片。
 
 统一交付目录 `docs/CRM-XBroker/xme-agent/v0.1.0/` 记录网关 API、CRM 和 SaaS 适配器契约、发版步骤及联验状态。
 

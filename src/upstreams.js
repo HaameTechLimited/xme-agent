@@ -1,4 +1,5 @@
 import { RequestError } from "./errors.js";
+import { isClientTool, resultIds } from "./tools.js";
 
 const text = (value) => typeof value === "string";
 const amount = (value) => text(value) && /^-?\d{1,20}(?:\.\d{1,18})?$/.test(value);
@@ -53,7 +54,14 @@ export function createUpstreams(config) {
     return value;
   }
 
+  function clientTool(subject, tool, parameters, signal) {
+    if (!isClientTool(tool)) throw new RequestError(403, "crm_access_denied");
+    return crm(`/internal/mcp/tools/${tool}?${new URLSearchParams(parameters)}`, { subject, signal });
+  }
+
   return {
+    clientTool,
+
     async settings(subject, signal) {
       const [local, platform] = await Promise.all([
         crmAccess(subject, signal),
@@ -134,31 +142,24 @@ export function createUpstreams(config) {
       });
     },
 
-    async balances(subject, kind, signal) {
-      const result = await crm(`/internal/xme/balances?${new URLSearchParams({ kind })}`, { subject, signal });
-      if (!Array.isArray(result) || !result.every((item) =>
-        item && text(item.ref) && item.ref.length > 0 && item.ref.length <= 128
-        && (kind === "wallet" || (text(item.suffix) && /^\d{1,4}$/.test(item.suffix)))
-        && text(item.currency) && /^[A-Z0-9]{2,12}$/.test(item.currency)
-        && amount(item.balance) && (item.dataTime == null || (text(item.dataTime) && Number.isFinite(Date.parse(item.dataTime))))
-      )) {
-        throw new RequestError(503, "crm_unavailable");
-      }
-      return result.map(({ ref, suffix, currency, balance, dataTime }) => ({
-        ref, suffix: kind === "trading" ? suffix : null, currency, balance, dataTime: dataTime ?? null,
-      }));
-    },
-
     async authorizeDelivery(subject, references, signal) {
       if (references.length === 0) return;
-      const kinds = [...new Set(references.map(({ kind }) => kind))];
-      const [access, ...current] = await Promise.all([
-        crmAccess(subject, signal), ...kinds.map((kind) => this.balances(subject, kind, signal)),
-      ]);
+      const current = new Map();
+      const access = await crmAccess(subject, signal);
       if (!access.enabled) throw new RequestError(403, "agent_disabled");
-      const available = new Map(kinds.map((kind, index) => [kind, new Set(current[index].map(({ ref }) => ref))]));
-      if (references.some(({ kind, ref }) => !available.get(kind).has(ref))) {
-        throw new RequestError(403, "account_access_denied");
+      for (const reference of references) {
+        // Balance cards use the account ID and older snapshots still store the same kind/ref shape.
+        const tool = reference.tool ?? (reference.kind === "wallet" ? "get_wallets" : "get_trading_accounts");
+        const parameters = reference.parameters ?? {};
+        const key = JSON.stringify([tool, parameters]);
+        if (!current.has(key)) {
+          const result = await clientTool(subject, tool, parameters, signal);
+          current.set(key, new Set(resultIds(result)));
+        }
+        const ids = reference.ids ?? [reference.ref];
+        if (ids.some((id) => !current.get(key).has(id))) {
+          throw new RequestError(403, "account_access_denied");
+        }
       }
     },
   };

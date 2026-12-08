@@ -21,6 +21,10 @@ const settings = {
 const crmSettings = { enabled: true, version: "1", guardRules: "", systemPrompt: "" };
 const tenant = "sandbox-a";
 const customer = "test-customer";
+const expectedTools = [
+  "get_wallets", "get_trading_accounts", "get_trading_details", "get_fund_audit_records",
+  "get_payment_orders", "get_fund_flows", "get_messages_and_announcements", "get_user_profile",
+];
 
 async function listen(server) {
   server.listen(0, "127.0.0.1");
@@ -70,7 +74,7 @@ async function fixture(t) {
     await pool.query(`DELETE FROM ${table}`);
   }
   const state = {
-    models: [], lookups: [], charges: new Map(), chargeCalls: [], available: 10, removeAfterFirstLookup: false,
+    models: [], lookups: [], clientToolCalls: [], charges: new Map(), chargeCalls: [], available: 10, removeAfterFirstLookup: false,
     routerFailure: null, guardVerdict: "ALLOW", rejectChargeStage: null, waitOnGuard: null,
     tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], saasPaths: [],
   };
@@ -105,14 +109,21 @@ async function fixture(t) {
         if (state.knowledgeUnavailable) return json(response, {}, 503);
         return json(response, state.knowledge[tenantId] ?? []);
       }
-      if (url.pathname === "/internal/xme/balances") {
+      if (url.pathname.startsWith("/internal/mcp/tools/")) {
+        const tool = url.pathname.split("/").at(-1);
+        assert(expectedTools.includes(tool));
+        assert.equal(request.headers.authorization, "Bearer crm-token");
+        state.clientToolCalls.push({ tool, parameters: Object.fromEntries(url.searchParams), customer: request.headers["x-customer-id"] });
         state.lookups.push(request.headers["x-customer-id"]);
         if (state.denyBalances) return json(response, {}, 403);
-        if (state.failWallet && url.searchParams.get("kind") === "wallet") {
-          return json(response, { unavailable: true }, 503);
+        if (state.failWallet && tool === "get_wallets") return json(response, {}, 503);
+        if (tool === "get_fund_flows") {
+          return json(response, { rows: state.hideFlow ? [] : [{ id: "flow-1", amount: "25.00" }] });
         }
-        return json(response, state.removeAfterFirstLookup && state.lookups.length > 1 ? [] : [
-          { ref: "account-1", suffix: "2048", currency: "USD", balance: "1250.00", dataTime: "2026-12-08T02:00:00Z" },
+        if (state.removeAfterFirstLookup && state.lookups.length > 1) return json(response, []);
+        if (tool === "get_wallets") return json(response, [{ id: "wallet-1", currency: "USD", balance: "1250.00" }]);
+        return json(response, [
+          { id: "account-1", account: "973652048", currency: "USD", balance: "1250.00" },
         ]);
       }
       if (url.pathname === "/api/v1/generation") {
@@ -140,13 +151,17 @@ async function fixture(t) {
         if (state.routerFailure === "stream") {
           return stream(response, generation, body.model, { content: "已输出" }, { truncated: true });
         }
-        if (body.tools?.length && !body.messages.some(({ role }) => role === "tool")) {
-          const call = { id: "call-0", type: "function", index: 0,
-            function: { name: "get_balance_summary", arguments: '{"kind":"trading","suffix":"2048"}' } };
-          const toolCalls = state.failWallet
-            ? [call, { ...call, id: "call-1", index: 1,
-              function: { name: "get_balance_summary", arguments: '{"kind":"wallet"}' } }]
-            : [call];
+        const question = JSON.stringify(body.messages.findLast(({ role }) => role === "user")?.content);
+        const selected = state.modelTool ?? (/解释尾号|比较交易账户/.test(question)
+          ? { name: "get_trading_accounts", parameters: {} } : null);
+        if (selected && body.tools?.some(({ function: definition }) => definition.name === selected.name)
+            && !body.messages.some(({ role }) => role === "tool")) {
+          const toolCalls = [{ id: "call-0", type: "function", index: 0,
+            function: { name: selected.name, arguments: JSON.stringify(selected.parameters) } }];
+          if (state.failWallet) {
+            toolCalls.push({ id: "call-1", type: "function", index: 1,
+              function: { name: "get_wallets", arguments: "{}" } });
+          }
           return stream(response, generation, body.model, { tool_calls: toolCalls }, { tools: true });
         }
         return stream(response, generation, body.model, { content: state.answerText ?? "这是只读查询说明。" });
@@ -237,7 +252,7 @@ integration("简单余额直接交付卡片，只结算守卫，重送和追问�
   assert.equal(first.events.at(-1).event, "done");
   const { conversationId, requestId } = first.events.at(-1).data;
   assert.deepEqual(first.events.find(({ event }) => event === "card").data.items, [
-    { suffix: "2048", currency: "USD", balance: "1250.00", dataTime: "2026-12-08T02:00:00Z" },
+    { suffix: "2048", currency: "USD", balance: "1250.00", dataTime: null },
   ]);
   assert.equal((await chat(input)).events.at(-1).data.requestId, requestId);
   assert.deepEqual(modelNames(state), ["test/guard"]);
@@ -288,8 +303,8 @@ integration("Pi 工具仅收到本轮必要字段，工具续跑仍受 Credit �
   assert.deepEqual(modelNames(state), ["test/guard", "test/reasoning", "test/reasoning"]);
   const toolContext = state.models[2].messages.find(({ role }) => role === "tool").content;
   const balances = JSON.parse(toolContext);
-  assert.deepEqual(Object.keys(balances[0]).sort(), ["balance", "currency", "dataTime", "suffix"]);
-  assert(!JSON.stringify(state.models).includes("account-1"));
+  assert.deepEqual(balances, [{ id: "account-1", account: "***2048", currency: "USD", balance: "1250.00" }]);
+  assert(!JSON.stringify(state.models).includes("973652048"));
   assert(!JSON.stringify(state.models).includes(customer));
 });
 
@@ -494,7 +509,7 @@ integration("压缩扣减失败时，SDK 跳过压缩后也不能继续推理", 
 integration("同一批工具有部分失败时，原有停止推理行为保持", async ({ chat, state }) => {
   state.failWallet = true;
   const reply = await chat(question("比较交易账户和钱包的余额"));
-  assert.equal(reply.events.at(-1).data.code, "crm_balance_unavailable");
+  assert.equal(reply.events.at(-1).data.code, "crm_unavailable");
   assert.deepEqual(modelNames(state), ["test/guard", "test/reasoning"]);
   assert.equal(state.lookups.length, 2);
 });
@@ -572,23 +587,39 @@ integration("租户知识只提供给当轮推理，快照以占位记录该轮"
 
 integration("租户和平台工具开关同时约束余额直出及 Pi 工具调用", async ({ chat, state }) => {
   state.tenantSettings[tenant] = { ...crmSettings, toolNames: [] };
-  for (const message of ["查尾号 2048 的交易账户余额", "解释尾号 2048 的交易账户余额"]) {
+  for (const message of ["查尾号 2048 的交易账户余额", "查询我的钱包余额"]) {
     const reply = await chat(question(message));
     assert.equal(reply.events.at(-1).event, "done");
     assert.match(reply.events[0].data.text, /未开放/);
   }
-  state.tenantSettings[tenant] = { ...crmSettings, toolNames: ["get_balance_summary", "unknown_tool"] };
+  state.tenantSettings[tenant] = { ...crmSettings, toolNames: ["get_trading_accounts", "unknown_tool"] };
   state.platformSettings[tenant] = { ...settings, toolNames: [] };
   const disabled = await chat(question("查尾号 2048 的交易账户余额"));
   assert.match(disabled.events[0].data.text, /未开放/);
   assert.equal(state.lookups.length, 0);
   assert.deepEqual(modelNames(state), ["test/guard", "test/guard", "test/guard"]);
 
-  state.platformSettings[tenant] = { ...settings, toolNames: ["get_balance_summary", "unknown_tool"] };
+  state.platformSettings[tenant] = { ...settings, toolNames: ["get_trading_accounts", "unknown_tool"] };
   const enabled = await chat(question("解释尾号 2048 的交易账户余额"));
   assert.equal(enabled.events.at(-1).event, "done");
-  assert.deepEqual(state.models[4].tools.map(({ function: { name } }) => name), ["get_balance_summary"]);
+  assert.deepEqual(state.models[4].tools.map(({ function: { name } }) => name), ["get_trading_accounts"]);
   assert(state.lookups.length > 0);
+});
+
+integration("默认只注册 Client 八项工具，以当前客户执行并在重放前复验", async ({ chat, state, get }) => {
+  state.modelTool = { name: "get_fund_flows", parameters: { type: "wallet", walletId: "wallet-test", pageNum: 1 } };
+  const input = question("查询钱包流水");
+  const reply = await chat(input);
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.deepEqual(state.models[1].tools.map(({ function: definition }) => definition.name), expectedTools);
+  const { conversationId } = reply.events.at(-1).data;
+  assert.deepEqual(state.clientToolCalls, Array.from({ length: 2 }, () => ({
+    tool: "get_fund_flows", parameters: { type: "wallet", walletId: "wallet-test", pageNum: "1" }, customer,
+  })));
+  state.hideFlow = true;
+  assert.equal((await chat(input)).status, 403);
+  const history = await (await get(`/internal/agent/conversations/${conversationId}/messages`)).json();
+  assert.equal(history.at(-1).code, "account_access_denied");
 });
 
 integration("工具关闭时，余额概念问题仍走普通问答", async ({ chat, state }) => {
