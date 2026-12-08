@@ -32,6 +32,7 @@ export class AgentStore {
   async ready() {
     await rows(this.pool, "SELECT id FROM xme_agent_conversation LIMIT 0");
     await rows(this.pool, "SELECT id FROM xme_agent_model_attempt LIMIT 0");
+    await rows(this.pool, "SELECT conversation_id FROM xme_agent_pi_session LIMIT 0");
   }
 
   async recoverExpired(db, id, requestId) {
@@ -129,13 +130,25 @@ export class AgentStore {
     `, [minute, minuteCount + 1, day, dayCount + 1, ...owner(subject)]);
   }
 
-  async finish(turn, status, result) {
+  async piSession(conversationId) {
+    const [session] = await rows(this.pool, "SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+    return session?.entries;
+  }
+
+  async finish(turn, status, result, sessionEntries) {
     return this.transaction(async (db) => {
       const [conversation] = await rows(db, `
         SELECT active_request_id AS active FROM xme_agent_conversation WHERE id = ? FOR UPDATE
       `, [turn.conversationId]);
       if (conversation.active !== turn.id) return false;
       await rows(db, `UPDATE xme_agent_turn SET status = ?, result = ? WHERE id = ?`, [status, JSON.stringify(result), turn.id]);
+      if (sessionEntries) {
+        const snapshot = JSON.stringify(sessionEntries);
+        await rows(db, `
+          INSERT INTO xme_agent_pi_session(conversation_id, entries) VALUES (?, ?)
+          ON DUPLICATE KEY UPDATE entries = ?
+        `, [turn.conversationId, snapshot, snapshot]);
+      }
       await rows(db, `
         UPDATE xme_agent_conversation SET active_request_id = NULL, active_until = NULL,
         updated_at = UTC_TIMESTAMP(6) WHERE id = ?

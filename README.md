@@ -1,10 +1,10 @@
 # XME Agent
 
-XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Agent Core 和 MySQL。首轮支持只读问答、余额卡片、同会话追问、余额解释、逐次模型用量记录和 Credit 补记。业务数据来自 CRM 内网适配器，权益、模型策略和 Credit 来自 SaaS。客户身份由 CRM 登录网关确认。
+XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MySQL。首轮支持只读问答、余额卡片、同会话追问、余额解释、逐次模型用量记录和 Credit 补记。业务数据来自 CRM 内网适配器，权益、模型策略和 Credit 来自 SaaS。客户身份由 CRM 登录网关确认。
 
 ## 运行
 
-需要 Node.js 22.19+ 和 MySQL 8。把 [sql/001-initial.sql](sql/001-initial.sql) 应用到独立的 Agent 数据库后，使用 [.env.example](.env.example) 配置进程环境。
+需要 Node.js 22.19+ 和 MySQL 8。在独立的 Agent 数据库按顺序执行 [001-initial.sql](sql/001-initial.sql) 和 [002-pi-session.sql](sql/002-pi-session.sql)。用 [.env.example](.env.example) 配置进程环境。
 
 ```sh
 npm ci --ignore-scripts
@@ -12,6 +12,8 @@ node --env-file=.env src/main.js
 ```
 
 默认监听 `127.0.0.1:8092`。容器可用 `docker build -t xme-agent .` 构建。对话使用 SSE，入口网关需关闭缓冲并允许服务最长 85 秒的单轮处理时间。网关经内网访问服务并负责校验登录、注入租户及客户身份。已完成但尚未扣减的成本，以及带 generation ID 的迟到回执，可用相同环境定期执行 `npm run reconcile`。节点进程收到终止信号后停止接受新连接并等待对话结束。
+
+Pi SDK 负责同会话续接和自动压缩。MySQL 保存 Pi 会话条目，升级前的会话在首次生成回复时导入合规文本历史。压缩、守卫和推理均逐次检查余额并计量。余额解释的私有工具结果仅用于当轮。简单余额仍直接返回 CRM 卡片。
 
 统一交付目录 `docs/CRM-XBroker/xme-agent/v0.1.0/` 记录网关 API、CRM 和 SaaS 适配器契约、发版步骤及联验状态。
 

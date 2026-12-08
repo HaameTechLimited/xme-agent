@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { createPool } from "mysql2/promise";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createHttpServer } from "../src/http.js";
 import { createOpenRouter, reconcileAttempts } from "../src/models.js";
 import { AgentStore } from "../src/store.js";
@@ -49,6 +50,11 @@ function stream(response, id, model, delta, { tools = false, cost = 0.001, trunc
   response.end("data: [DONE]\n\n");
 }
 
+function isSummaryRequest({ messages }) {
+  return messages.some(({ role, content }) =>
+    role === "system" && typeof content === "string" && content.startsWith("You are a context summarization assistant."));
+}
+
 function events(text) {
   return text.split("\n\n").flatMap((frame) => {
     const match = frame.match(/^event: ([^\n]+)\ndata: (.+)$/);
@@ -59,14 +65,15 @@ function events(text) {
 async function fixture(t) {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test", "Requires a dedicated xme_agent_test database");
   const pool = createPool({ uri: databaseUrl, multipleStatements: true, connectionLimit: 8 });
-  const ddl = await readFile(new URL("../sql/001-initial.sql", import.meta.url), "utf8");
-  await pool.query(ddl);
-  for (const table of ["xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"]) {
+  for (const migration of ["001-initial.sql", "002-pi-session.sql"]) {
+    await pool.query(await readFile(new URL(`../sql/${migration}`, import.meta.url), "utf8"));
+  }
+  for (const table of ["xme_agent_pi_session", "xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"]) {
     await pool.query(`DELETE FROM ${table}`);
   }
   const state = {
     models: [], lookups: [], charges: new Map(), chargeCalls: [], available: 10, removeAfterFirstLookup: false,
-    routerFailure: null, guardVerdict: "ALLOW", refuseCharge: false, waitOnGuard: null,
+    routerFailure: null, guardVerdict: "ALLOW", rejectChargeStage: null, waitOnGuard: null,
   };
   const upstream = createServer(async (request, response) => {
     try {
@@ -77,7 +84,7 @@ async function fixture(t) {
         const charge = await requestJson(request);
         state.chargeCalls.push(charge.attemptId);
         assert.equal(request.headers["idempotency-key"], charge.attemptId);
-        if (state.refuseCharge) return json(response, { unavailable: true }, 503);
+        if (state.rejectChargeStage === charge.stage) return json(response, { unavailable: true }, 503);
         if (!state.charges.has(charge.attemptId)) {
           state.charges.set(charge.attemptId, charge);
           state.available -= Number(charge.amountUsd) * 100;
@@ -89,6 +96,9 @@ async function fixture(t) {
       }
       if (url.pathname === "/internal/xme/balances") {
         state.lookups.push(request.headers["x-customer-id"]);
+        if (state.failWallet && url.searchParams.get("kind") === "wallet") {
+          return json(response, { unavailable: true }, 503);
+        }
         return json(response, state.removeAfterFirstLookup && state.lookups.length > 1 ? [] : [
           { ref: "account-1", suffix: "2048", currency: "USD", balance: "1250.00", dataTime: "2026-12-08T02:00:00Z" },
         ]);
@@ -106,6 +116,9 @@ async function fixture(t) {
           if (state.waitOnGuard) await state.waitOnGuard;
           return stream(response, generation, body.model, { content: state.guardVerdict }, { cost: 0.01 });
         }
+        if (isSummaryRequest(body)) {
+          return stream(response, generation, body.model, { content: "已压缩旧对话：保留页面导航问题。" }, { cost: 0.01 });
+        }
         if (body.model === "test/reasoning" && state.routerFailure === "503") {
           return json(response, { error: { message: "unavailable", code: 503 } }, 503);
         }
@@ -115,7 +128,11 @@ async function fixture(t) {
         if (body.tools?.length && !body.messages.some(({ role }) => role === "tool")) {
           const call = { id: "call-0", type: "function", index: 0,
             function: { name: "get_balance_summary", arguments: '{"kind":"trading","suffix":"2048"}' } };
-          return stream(response, generation, body.model, { tool_calls: [call] }, { tools: true });
+          const toolCalls = state.failWallet
+            ? [call, { ...call, id: "call-1", index: 1,
+              function: { name: "get_balance_summary", arguments: '{"kind":"wallet"}' } }]
+            : [call];
+          return stream(response, generation, body.model, { tool_calls: toolCalls }, { tools: true });
         }
         return stream(response, generation, body.model, { content: "这是只读查询说明。" });
       }
@@ -129,14 +146,23 @@ async function fixture(t) {
   const router = createOpenRouter(baseUrl + "/api/v1", "test-key");
   const upstreams = createUpstreams({ crmUrl: baseUrl, crmToken: "crm-token", saasUrl: baseUrl, saasToken: "saas-token" });
   const runtime = { store, router, upstreams };
-  const server = createHttpServer({ store, gatewayToken: "gateway-test", turns: createTurnService(runtime) });
-  const serviceUrl = await listen(server);
+  const newServer = () => createHttpServer({
+    store, gatewayToken: "gateway-test",
+    turns: createTurnService({ ...runtime, router: createOpenRouter(baseUrl + "/api/v1", "test-key") }),
+  });
+  let server = newServer();
+  let serviceUrl = await listen(server);
   t.after(async () => {
     await Promise.all([new Promise((resolve) => server.close(resolve)), new Promise((resolve) => upstream.close(resolve)), pool.end()]);
   });
   const headers = { Authorization: "Bearer gateway-test", "X-Tenant-Id": tenant, "X-Customer-Id": customer, "Content-Type": "application/json" };
   return {
     state, pool, runtime, headers,
+    async restart() {
+      await new Promise((resolve) => server.close(resolve));
+      server = newServer();
+      serviceUrl = await listen(server);
+    },
     get: (path, override = {}) => fetch(serviceUrl + path, { headers: { ...headers, ...override } }),
     async chat(input, override = {}) {
       const response = await fetch(serviceUrl + "/internal/agent/chat", {
@@ -261,4 +287,112 @@ integration("营业开关和用户频控在模型前执行", async ({ chat, stat
   assert.equal((await chat(question("查询余额"))).events.at(-1).event, "done");
   assert.equal((await chat(question("查询余额"))).status, 429);
   assert.deepEqual(modelNames(state), ["test/guard"]);
+});
+
+integration("完整 SDK 恢复同会话及旧版历史，新会话从当前问题开始", async ({ chat, pool, restart, state }) => {
+  const initial = await chat(question("旧版会话中的页面入口在哪里？"));
+  assert.equal(initial.events.at(-1).event, "done");
+  const { conversationId } = initial.events.at(-1).data;
+  // Simulate an existing conversation created before the Pi session migration.
+  await pool.execute("DELETE FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+  assert.equal((await chat(question("同一个页面怎么返回？", conversationId))).events.at(-1).event, "done");
+  const [snapshots] = await pool.query("SELECT entries FROM xme_agent_pi_session");
+  assert.equal(snapshots.length, 1);
+  assert(snapshots[0].entries.some(({ type, message }) =>
+    type === "message" && message.role === "user" && message.content === "旧版会话中的页面入口在哪里？"));
+  await restart();
+
+  assert.equal((await chat(question("重启以后呢？", conversationId))).events.at(-1).event, "done");
+  assert(JSON.stringify(state.models.at(-1).messages).includes("同一个页面怎么返回？"));
+  assert(JSON.stringify(state.models.at(-1).messages).includes("旧版会话中的页面入口在哪里？"));
+  assert.equal((await chat(question("开启一个无关的新会话"))).events.at(-1).event, "done");
+  assert(!JSON.stringify(state.models.at(-1).messages).includes("旧版会话中的页面入口在哪里？"));
+});
+
+async function seedLongSession(pool, conversationId) {
+  const session = SessionManager.inMemory();
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  for (let index = 0; index < 10; index += 1) {
+    session.appendMessage({ role: "user", content: `第 ${index} 轮页面导航问题 ${"历史页面入口 ".repeat(700)}`, timestamp: index });
+    session.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: `第 ${index} 轮回答 ${"请查看历史说明 ".repeat(700)}` }],
+      api: "openai-completions", provider: "openrouter", model: "test/reasoning", stopReason: "stop", timestamp: index,
+      usage: { input: 30000, output: 3100, cacheRead: 0, cacheWrite: 0, totalTokens: 33100, cost },
+    });
+  }
+  await pool.execute("UPDATE xme_agent_pi_session SET entries = ? WHERE conversation_id = ?",
+    [JSON.stringify([session.getHeader(), ...session.getEntries()]), conversationId]);
+}
+
+integration("Pi 原生自动压缩单独结算费用，摘要写入 MySQL 并供续接", async ({ chat, state, pool, restart }) => {
+  const initial = await chat(question("如何打开帮助页？"));
+  assert.equal(initial.events.at(-1).event, "done");
+  const { conversationId } = initial.events.at(-1).data;
+  await seedLongSession(pool, conversationId);
+  const followUp = await chat(question("如何返回入口？", conversationId));
+  assert.equal(followUp.events.at(-1).event, "done");
+  const [entries] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+  assert(entries[0].entries.some(({ type, summary }) => type === "compaction" && summary.includes("已压缩旧对话")));
+  const [attempts] = await pool.execute("SELECT stage, charged_at AS chargedAt FROM xme_agent_model_attempt WHERE request_id = ? ORDER BY created_at",
+    [followUp.events.at(-1).data.requestId]);
+  const summaryRequests = state.models.filter(isSummaryRequest);
+  assert(summaryRequests.length > 0);
+  assert.deepEqual(attempts.map(({ stage }) => stage),
+    ["guard", ...summaryRequests.map(() => "compaction"), "reasoning"]);
+  assert(attempts.every(({ chargedAt }) => chargedAt));
+  assert(!followUp.events.some(({ event, data }) => event === "delta" && data.text.includes("已压缩旧对话")));
+  await restart();
+  assert.equal((await chat(question("请补充入口的说明", conversationId))).events.at(-1).event, "done");
+  assert(JSON.stringify(state.models.at(-1).messages).includes("已压缩旧对话"));
+});
+
+integration("压缩耗尽 Credit 后，SDK 后续推理在发出前被拦截", async ({ chat, pool, state }) => {
+  const initial = await chat(question("客户帮助页怎么打开？"));
+  assert.equal(initial.events.at(-1).event, "done");
+  const { conversationId } = initial.events.at(-1).data;
+  await seedLongSession(pool, conversationId);
+  state.available = 2;
+  const followUp = await chat(question("之后怎么办？", conversationId));
+  assert.equal(followUp.events.at(-1).data.code, "credit_exhausted");
+  assert.deepEqual(modelNames(state).slice(2), ["test/guard", "test/reasoning"]);
+  const charges = [...state.charges.values()].slice(2);
+  assert.deepEqual(charges.map(({ stage }) => stage), ["guard", "compaction"]);
+});
+
+integration("余额解释只用本轮工具数据，私有结果不进入后续 Pi 会话", async ({ chat, pool, state }) => {
+  const initial = await chat(question("怎样使用帮助页？"));
+  assert.equal(initial.events.at(-1).event, "done");
+  const { conversationId } = initial.events.at(-1).data;
+  const [before] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+  const compare = await chat(question("解释尾号 2048 的交易账户余额", conversationId));
+  assert.equal(compare.events.at(-1).event, "done");
+  const [after] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+  assert.deepEqual(after[0].entries, before[0].entries);
+  assert.equal((await chat(question("再次打开帮助页", conversationId))).events.at(-1).event, "done");
+  assert(!JSON.stringify(state.models.at(-1).messages).includes("1250.00"));
+});
+
+integration("压缩扣减失败时，SDK 跳过压缩后也不能继续推理", async ({ chat, pool, state }) => {
+  const initial = await chat(question("如何打开帮助入口？"));
+  assert.equal(initial.events.at(-1).event, "done");
+  const { conversationId } = initial.events.at(-1).data;
+  await seedLongSession(pool, conversationId);
+  state.rejectChargeStage = "compaction";
+  const followUp = await chat(question("接下来如何处理？", conversationId));
+  assert.equal(followUp.events.at(-1).data.code, "saas_unavailable");
+  const requests = state.models.slice(2);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].model, "test/guard");
+  assert(isSummaryRequest(requests[1]));
+  const [ledger] = await pool.query("SELECT stage, charged_at AS chargedAt FROM xme_agent_model_attempt WHERE stage = 'compaction'");
+  assert.deepEqual(ledger, [{ stage: "compaction", chargedAt: null }]);
+});
+
+integration("同一批工具有部分失败时，原有停止推理行为保持", async ({ chat, state }) => {
+  state.failWallet = true;
+  const reply = await chat(question("比较交易账户和钱包的余额"));
+  assert.equal(reply.events.at(-1).data.code, "crm_balance_unavailable");
+  assert.deepEqual(modelNames(state), ["test/guard", "test/reasoning"]);
+  assert.equal(state.lookups.length, 2);
 });

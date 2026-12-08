@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { RequestError } from "./errors.js";
 
@@ -9,7 +10,20 @@ const validCost = (value) => typeof value === "number" && Number.isFinite(value)
 const decimalCost = (value) => value.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 18 });
 
 export function createOpenRouter(baseUrl, apiKey) {
+  let runtime;
+
+  async function initRuntime() {
+    const credentials = new InMemoryCredentialStore();
+    await credentials.modify("openrouter", () => ({ type: "api_key", key: apiKey }));
+    return ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
+  }
+
   return {
+    sessionRuntime() {
+      runtime ??= initRuntime();
+      return runtime;
+    },
+
     model(id) {
       return {
         id, name: id, api: "openai-completions", provider: "openrouter", baseUrl,
@@ -62,10 +76,12 @@ async function settle(store, upstreams, charge) {
 
 export function createModelRun({ subject, turn, settings, signal, store, upstreams, router }) {
   let remaining = 7;
+  let accountingFailure;
   const firstModel = router.model(settings.reasoningModels[0]);
 
-  async function attempt(model, context, stage, onEvent, callSignal = signal) {
+  async function attempt(model, context, stage, onEvent, callSignal = signal, maxTokens) {
     callSignal.throwIfAborted();
+    if (accountingFailure) throw accountingFailure;
     if (remaining-- <= 0) throw new RequestError(422, "model_call_limit");
     const periodId = await upstreams.credit(subject, callSignal);
     callSignal.throwIfAborted();
@@ -83,7 +99,7 @@ export function createModelRun({ subject, turn, settings, signal, store, upstrea
     try {
       const upstream = router.send(model, context, {
         signal: providerSignal,
-        maxTokens: stage === "guard" ? 16 : 800,
+        maxTokens: stage === "compaction" ? maxTokens ?? model.maxTokens : stage === "guard" ? 16 : 800,
         temperature: stage === "guard" ? 0 : 0.2,
         captureGeneration,
       });
@@ -103,8 +119,13 @@ export function createModelRun({ subject, turn, settings, signal, store, upstrea
       outputTokens: usage?.output ?? null,
       amountUsd: usage?.cost.totalFromProvider === true && validCost(usage.cost.total) ? decimalCost(usage.cost.total) : null,
     };
-    await store.recordReceipt(info.id, receipt);
-    if (receipt.amountUsd !== null) await settle(store, upstreams, { ...info, ...receipt, generationId });
+    try {
+      await store.recordReceipt(info.id, receipt);
+      if (receipt.amountUsd !== null) await settle(store, upstreams, { ...info, ...receipt, generationId });
+    } catch (error) {
+      accountingFailure = error;
+      throw error;
+    }
     const retryable = !callSignal.aborted && (timeout.aborted
       || (message.stopReason === "error" && /^5\d\d(?:\D|$)/.test(message.errorMessage ?? "")));
     return { message, retryable };
@@ -130,15 +151,16 @@ ${settings.guardRules}`,
       throw new RequestError(503, "guard_unavailable");
     },
 
-    streamFn(_model, context, options) {
+    stream(model, context, options, stage) {
       const stream = createAssistantMessageEventStream();
       const callSignal = options?.signal ? AbortSignal.any([signal, options.signal]) : signal;
       async function run() {
         let final;
         let started = false;
-        for (const id of settings.reasoningModels) {
+        const models = stage === "compaction" ? [model] : settings.reasoningModels.map((id) => router.model(id));
+        for (const candidate of models) {
           let producedText = false;
-          const result = await attempt(router.model(id), context, "reasoning", (event) => {
+          const result = await attempt(candidate, context, stage, (event) => {
             if (event.type !== "text_delta") return;
             producedText = true;
             if (!started) {
@@ -146,7 +168,7 @@ ${settings.guardRules}`,
               stream.push({ type: "start", partial: event.partial });
             }
             stream.push(event);
-          }, callSignal);
+          }, callSignal, options?.maxTokens);
           final = result.message;
           if (producedText || !result.retryable) break;
         }
@@ -154,7 +176,7 @@ ${settings.guardRules}`,
       }
       void run().then(
         (message) => stream.end(message),
-        (error) => stream.end(failedMessage(firstModel, error, callSignal)),
+        (error) => stream.end(failedMessage(model, error, callSignal)),
       );
       return stream;
     },
