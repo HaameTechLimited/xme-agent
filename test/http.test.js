@@ -18,6 +18,7 @@ const settings = {
   enabled: true, version: "1", guardModel: "test/guard", reasoningModels: ["test/reasoning", "test/fallback"],
   guardRules: "", systemPrompt: "", limits: { perMinute: 30, perDay: 100 },
 };
+const crmSettings = { enabled: true, version: "1", guardRules: "", systemPrompt: "" };
 const tenant = "sandbox-a";
 const customer = "test-customer";
 
@@ -74,11 +75,15 @@ async function fixture(t) {
   const state = {
     models: [], lookups: [], charges: new Map(), chargeCalls: [], available: 10, removeAfterFirstLookup: false,
     routerFailure: null, guardVerdict: "ALLOW", rejectChargeStage: null, waitOnGuard: null,
+    tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [],
   };
   const upstream = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, "http://localhost");
-      if (url.pathname.endsWith("/runtime")) return json(response, state.settings ?? settings);
+      if (url.pathname.endsWith("/runtime")) {
+        const tenantId = decodeURIComponent(url.pathname.split("/")[4]);
+        return json(response, state.platformSettings[tenantId] ?? state.settings ?? settings);
+      }
       if (url.pathname.endsWith("/credit")) return json(response, { available: String(state.available), periodId: "p0" });
       if (url.pathname.endsWith("/charges")) {
         const charge = await requestJson(request);
@@ -92,7 +97,15 @@ async function fixture(t) {
         return json(response, { accepted: true });
       }
       if (url.pathname === "/internal/xme/access") {
-        return json(response, { enabled: true, version: "1", guardRules: "", systemPrompt: "" });
+        return json(response, state.tenantSettings[request.headers["x-tenant-id"]] ?? crmSettings);
+      }
+      if (url.pathname === "/internal/xme/knowledge/search") {
+        const body = await requestJson(request);
+        const tenantId = request.headers["x-tenant-id"];
+        const customerId = request.headers["x-customer-id"];
+        state.searches.push({ tenantId, customerId, ...body });
+        if (state.knowledgeUnavailable) return json(response, {}, 503);
+        return json(response, state.knowledge[tenantId] ?? []);
       }
       if (url.pathname === "/internal/xme/balances") {
         state.lookups.push(request.headers["x-customer-id"]);
@@ -134,7 +147,7 @@ async function fixture(t) {
             : [call];
           return stream(response, generation, body.model, { tool_calls: toolCalls }, { tools: true });
         }
-        return stream(response, generation, body.model, { content: "这是只读查询说明。" });
+        return stream(response, generation, body.model, { content: state.answerText ?? "这是只读查询说明。" });
       }
       return json(response, {}, 404);
     } catch {
@@ -395,4 +408,122 @@ integration("同一批工具有部分失败时，原有停止推理行为保持"
   assert.equal(reply.events.at(-1).data.code, "crm_balance_unavailable");
   assert.deepEqual(modelNames(state), ["test/guard", "test/reasoning"]);
   assert.equal(state.lookups.length, 2);
+});
+
+function promptMessages(state, model) {
+  return state.models.filter((body) => body.model === model).map(({ messages }) => JSON.stringify(messages));
+}
+
+integration("每轮使用平台和租户配置快照，下一轮读取新版且版本随轮次记录", async ({ chat, state, pool }) => {
+  state.platformSettings[tenant] = { ...settings, version: "platform-v1", systemPrompt: "平台答复规约", guardRules: "平台守卫规约" };
+  state.tenantSettings[tenant] = { ...crmSettings, version: "tenant-v1", systemPrompt: "租户甲旧口径", guardRules: "租户甲旧守卫" };
+  state.tenantSettings["sandbox-b"] = { ...crmSettings, systemPrompt: "租户乙口径", guardRules: "租户乙守卫" };
+  let releaseGuard;
+  state.waitOnGuard = new Promise((resolve) => { releaseGuard = resolve; });
+  const first = chat(question("怎么打开帮助中心？"));
+  try {
+    for (let i = 0; state.models.length === 0 && i < 100; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(state.models[0]?.model, "test/guard");
+    state.tenantSettings[tenant] = { ...crmSettings, version: "tenant-v2", systemPrompt: "租户甲新口径", guardRules: "租户甲新守卫" };
+  } finally {
+    releaseGuard();
+  }
+  const firstReply = await first;
+  const last = firstReply.events.at(-1);
+  assert.equal(last.event, "done");
+  assert.match(promptMessages(state, "test/guard")[0], /平台守卫规约.*租户甲旧守卫/);
+  assert.match(promptMessages(state, "test/reasoning")[0], /平台答复规约.*租户甲旧口径/);
+  const retried = await chat(question("继续说明", last.data.conversationId));
+  assert.equal(retried.events.at(-1).event, "done");
+  assert.match(promptMessages(state, "test/reasoning")[1], /租户甲新口径/);
+  assert.doesNotMatch(promptMessages(state, "test/reasoning")[1], /租户甲旧口径/);
+
+  assert.equal((await chat(question("给出我的帮助入口"), { "X-Tenant-Id": "sandbox-b" })).events.at(-1).event, "done");
+  assert.match(promptMessages(state, "test/reasoning")[2], /租户乙口径/);
+  assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /租户甲/);
+
+  const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE id = ?", [last.data.requestId]);
+  assert.deepEqual(rows[0].result.configVersions, { platform: "platform-v1", tenant: "tenant-v1" });
+});
+
+integration("租户知识只提供给当轮推理，停用后跨轮和旧会话导入均跳过", async ({ chat, state, pool }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ref: "kb-a-1", title: "甲帮助页", excerpt: "甲租户内部渠道 蓝鲸入口" }];
+  state.answerText = "甲租户使用蓝鲸入口。";
+  const first = await chat(question("如何打开帮助页？"));
+  assert.equal(first.events.at(-1).event, "done");
+  assert.deepEqual(state.searches, [{ tenantId: tenant, customerId: customer, query: "如何打开帮助页？", limit: 5 }]);
+  assert.match(promptMessages(state, "test/reasoning")[0], /甲租户内部渠道 蓝鲸入口/);
+  assert.doesNotMatch(promptMessages(state, "test/guard")[0], /蓝鲸入口/);
+  const [snapshot] = await pool.query("SELECT entries FROM xme_agent_pi_session");
+  assert.equal(snapshot.length, 0);
+  const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE id = ?", [first.events.at(-1).data.requestId]);
+  assert.deepEqual(rows[0].result.knowledgeRefs, ["kb-a-1"]);
+  assert.match(rows[0].result.text, /蓝鲸入口/);
+
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: false };
+  state.answerText = "请查看您的帮助页。";
+  const next = await chat(question("还能怎样打开？", first.events.at(-1).data.conversationId));
+  assert.equal(next.events.at(-1).event, "done");
+  assert.doesNotMatch(promptMessages(state, "test/reasoning")[1], /蓝鲸入口/);
+  assert.equal(state.searches.length, 1);
+
+  state.tenantSettings["sandbox-b"] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge["sandbox-b"] = [{ ref: "kb-b-1", title: "乙帮助页", excerpt: "乙租户使用银鲤入口" }];
+  await chat(question("如何打开帮助页？"), { "X-Tenant-Id": "sandbox-b", "X-Customer-Id": "other-customer" });
+  assert.deepEqual(state.searches[1], { tenantId: "sandbox-b", customerId: "other-customer", query: "如何打开帮助页？", limit: 5 });
+  assert.match(promptMessages(state, "test/reasoning")[2], /银鲤入口/);
+  assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /蓝鲸入口/);
+});
+
+integration("租户和平台工具开关同时约束余额直出及 Pi 工具调用", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, toolNames: [] };
+  for (const message of ["查尾号 2048 的交易账户余额", "解释尾号 2048 的交易账户余额"]) {
+    const reply = await chat(question(message));
+    assert.equal(reply.events.at(-1).event, "done");
+    assert.match(reply.events[0].data.text, /未开放/);
+  }
+  state.tenantSettings[tenant] = { ...crmSettings, toolNames: ["get_balance_summary", "unknown_tool"] };
+  state.platformSettings[tenant] = { ...settings, toolNames: [] };
+  const disabled = await chat(question("查尾号 2048 的交易账户余额"));
+  assert.match(disabled.events[0].data.text, /未开放/);
+  assert.equal(state.lookups.length, 0);
+  assert.deepEqual(modelNames(state), ["test/guard", "test/guard", "test/guard"]);
+
+  state.platformSettings[tenant] = { ...settings, toolNames: ["get_balance_summary", "unknown_tool"] };
+  const enabled = await chat(question("解释尾号 2048 的交易账户余额"));
+  assert.equal(enabled.events.at(-1).event, "done");
+  assert.deepEqual(state.models[4].tools.map(({ function: { name } }) => name), ["get_balance_summary"]);
+  assert(state.lookups.length > 0);
+});
+
+integration("守卫拦截时跳过知识检索，检索失败时停止推理", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.guardVerdict = "BLOCK";
+  assert.equal((await chat(question("这个要求会被拒绝"))).events.at(-1).event, "blocked");
+  assert.equal(state.searches.length, 0);
+
+  state.guardVerdict = "ALLOW";
+  state.knowledgeUnavailable = true;
+  const failed = await chat(question("查找帮助手册"));
+  assert.equal(failed.events.at(-1).data.code, "knowledge_unavailable");
+  assert.equal(state.searches.length, 1);
+  assert.deepEqual(modelNames(state), ["test/guard", "test/guard"]);
+});
+
+integration("自动压缩只读取会话上下文，当轮知识只传给正式推理", async ({ chat, pool, state }) => {
+  const first = await chat(question("如何进入帮助页？"));
+  assert.equal(first.events.at(-1).event, "done");
+  const { conversationId } = first.events.at(-1).data;
+  await seedLongSession(pool, conversationId);
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ref: "kb-c-1", title: "路线", excerpt: "本轮引用：红松入口" }];
+  const followUp = await chat(question("接着解释入口", conversationId));
+  assert.equal(followUp.events.at(-1).event, "done");
+  const summaries = state.models.filter(isSummaryRequest);
+  assert(summaries.length > 0);
+  assert(summaries.every(({ messages }) => !JSON.stringify(messages).includes("红松入口")));
+  assert.match(JSON.stringify(state.models.at(-1).messages), /红松入口/);
 });

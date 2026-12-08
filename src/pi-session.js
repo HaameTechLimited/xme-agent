@@ -1,11 +1,12 @@
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
-export async function openPiSession({ modelRun, modelRuntime, entries, history, systemPrompt, tools }) {
+export async function openPiSession({ modelRun, modelRuntime, entries, history, systemPrompt, tools, prepareReasoning }) {
   const cwd = process.cwd();
   const sessionManager = SessionManager.inMemory(cwd, undefined, entries);
   if (!entries) {
     for (const turn of history) {
-      if (turn.status !== "completed" || !turn.result?.text || turn.result.references?.length || turn.result.card) continue;
+      if (turn.status !== "completed" || !turn.result?.text || turn.result.references?.length
+          || turn.result.knowledgeRefs?.length || turn.result.card) continue;
       sessionManager.appendMessage({ role: "user", content: turn.question, timestamp: 0 });
       sessionManager.appendMessage({
         role: "assistant", content: [{ type: "text", text: turn.result.text }],
@@ -38,8 +39,9 @@ export async function openPiSession({ modelRun, modelRuntime, entries, history, 
     if (type === "compaction_start") compacting = true;
     if (type === "compaction_end") compacting = false;
   });
-  session.agent.streamFunction = (model, context, options) =>
-    modelRun.stream(model, context, options, compacting ? "compaction" : "reasoning");
+  session.agent.streamFunction = (model, context, options) => compacting
+    ? modelRun.stream(model, context, options, "compaction")
+    : modelRun.stream(model, prepareReasoning(context), options, "reasoning");
   session.agent.toolExecution = "sequential";
 
   return { session, sessionManager, unsubscribe };
