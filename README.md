@@ -4,7 +4,7 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 ## 运行
 
-需要 Node.js 22.19+ 和 MySQL 8。在独立的 Agent 数据库按顺序执行 [001-initial.sql](sql/001-initial.sql) 和 [002-pi-session.sql](sql/002-pi-session.sql)。用 [.env.example](.env.example) 配置进程环境。
+需要 Node.js 22.19+ 和 MySQL 8。在独立的 Agent 数据库执行 [001-initial.sql](sql/001-initial.sql)。新库和已有库使用同一份脚本。用 [.env.example](.env.example) 配置进程环境。
 
 ```sh
 npm ci --ignore-scripts

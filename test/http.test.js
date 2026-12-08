@@ -66,9 +66,7 @@ function events(text) {
 async function fixture(t) {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test", "Requires a dedicated xme_agent_test database");
   const pool = createPool({ uri: databaseUrl, multipleStatements: true, connectionLimit: 8 });
-  for (const migration of ["001-initial.sql", "002-pi-session.sql"]) {
-    await pool.query(await readFile(new URL(`../sql/${migration}`, import.meta.url), "utf8"));
-  }
+  await pool.query(await readFile(new URL("../sql/001-initial.sql", import.meta.url), "utf8"));
   for (const table of ["xme_agent_pi_session", "xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"]) {
     await pool.query(`DELETE FROM ${table}`);
   }
