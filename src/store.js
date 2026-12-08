@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { RequestError } from "./errors.js";
 import { legacyTenantTables } from "./schema.js";
 
-const turnFields = "id, conversation_id AS conversationId, question, status, result";
+const turnFields = "request_id AS id, conversation_id AS conversationId, question, status, result";
 
 async function rows(db, sql, params = []) {
   const [result] = await db.execute(sql, params);
@@ -30,8 +30,8 @@ export class AgentStore {
   }
 
   async ready() {
-    await rows(this.pool, "SELECT id FROM xme_agent_conversation LIMIT 0");
-    await rows(this.pool, "SELECT id FROM xme_agent_model_attempt LIMIT 0");
+    await rows(this.pool, "SELECT conversation_id FROM xme_agent_conversation LIMIT 0");
+    await rows(this.pool, "SELECT attempt_id FROM xme_agent_model_attempt LIMIT 0");
     await rows(this.pool, "SELECT conversation_id FROM xme_agent_pi_session LIMIT 0");
     if ((await legacyTenantTables(this.pool)).length > 0) throw new Error("xme_agent_schema_requires_migration");
   }
@@ -39,10 +39,10 @@ export class AgentStore {
   async recoverExpired(db, id, requestId) {
     await rows(db, `
       UPDATE xme_agent_turn SET status = 'interrupted', result = JSON_OBJECT('code', 'request_interrupted')
-      WHERE id = ? AND status = 'running'
+      WHERE request_id = ? AND status = 'running'
     `, [requestId]);
     await rows(db, `
-      UPDATE xme_agent_conversation SET active_request_id = NULL, active_until = NULL WHERE id = ?
+      UPDATE xme_agent_conversation SET active_request_id = NULL, active_until = NULL WHERE conversation_id = ?
     `, [id]);
   }
 
@@ -58,9 +58,9 @@ export class AgentStore {
     return this.transaction(async (db) => {
       const [conversation] = await rows(db, `
         SELECT active_request_id AS active, active_until <= UTC_TIMESTAMP(6) AS expired
-        FROM xme_agent_conversation WHERE id = ? FOR UPDATE
+        FROM xme_agent_conversation WHERE conversation_id = ? FOR UPDATE
       `, [turn.conversationId]);
-      const [current] = await rows(db, `SELECT ${turnFields} FROM xme_agent_turn WHERE id = ? FOR UPDATE`, [turn.id]);
+      const [current] = await rows(db, `SELECT ${turnFields} FROM xme_agent_turn WHERE request_id = ? FOR UPDATE`, [turn.id]);
       if (current.status !== "running") return current;
       if (conversation.active !== turn.id || !conversation.expired) {
         throw new RequestError(409, "conversation_busy");
@@ -78,7 +78,7 @@ export class AgentStore {
         if (input.conversationId) {
           const [conversation] = await rows(db, `
             SELECT active_request_id AS active, active_until <= UTC_TIMESTAMP(6) AS expired
-            FROM xme_agent_conversation WHERE id = ? AND customer_id = ? FOR UPDATE
+            FROM xme_agent_conversation WHERE conversation_id = ? AND customer_id = ? FOR UPDATE
           `, [conversationId, subject.customerId]);
           if (!conversation) throw new RequestError(404, "conversation_not_found");
           if (conversation.active) {
@@ -87,18 +87,18 @@ export class AgentStore {
           }
         } else {
           await rows(db, `
-            INSERT INTO xme_agent_conversation(id, customer_id, title, updated_at)
+            INSERT INTO xme_agent_conversation(conversation_id, customer_id, title, updated_at)
             VALUES (?, ?, ?, UTC_TIMESTAMP(6))
           `, [conversationId, subject.customerId, [...input.message].slice(0, 60).join("")]);
         }
         await this.checkRate(db, subject, limits);
         await rows(db, `
-          INSERT INTO xme_agent_turn(id, conversation_id, customer_id, client_message_id, question, status, created_at)
+          INSERT INTO xme_agent_turn(request_id, conversation_id, customer_id, client_message_id, question, status, created_at)
           VALUES (?, ?, ?, ?, ?, 'running', UTC_TIMESTAMP(6))
         `, [id, conversationId, subject.customerId, input.clientMessageId, input.message]);
         await rows(db, `
           UPDATE xme_agent_conversation SET active_request_id = ?,
-          active_until = TIMESTAMPADD(SECOND, 120, UTC_TIMESTAMP(6)), updated_at = UTC_TIMESTAMP(6) WHERE id = ?
+          active_until = TIMESTAMPADD(SECOND, 120, UTC_TIMESTAMP(6)), updated_at = UTC_TIMESTAMP(6) WHERE conversation_id = ?
         `, [id, conversationId]);
         return { id, conversationId, question: input.message, status: "running" };
       });
@@ -140,10 +140,10 @@ export class AgentStore {
   async finish(turn, status, result, sessionEntries) {
     return this.transaction(async (db) => {
       const [conversation] = await rows(db, `
-        SELECT active_request_id AS active FROM xme_agent_conversation WHERE id = ? FOR UPDATE
+        SELECT active_request_id AS active FROM xme_agent_conversation WHERE conversation_id = ? FOR UPDATE
       `, [turn.conversationId]);
       if (conversation.active !== turn.id) return false;
-      await rows(db, `UPDATE xme_agent_turn SET status = ?, result = ? WHERE id = ?`, [status, JSON.stringify(result), turn.id]);
+      await rows(db, `UPDATE xme_agent_turn SET status = ?, result = ? WHERE request_id = ?`, [status, JSON.stringify(result), turn.id]);
       if (sessionEntries) {
         const snapshot = JSON.stringify(sessionEntries);
         await rows(db, `
@@ -153,7 +153,7 @@ export class AgentStore {
       }
       await rows(db, `
         UPDATE xme_agent_conversation SET active_request_id = NULL, active_until = NULL,
-        updated_at = UTC_TIMESTAMP(6) WHERE id = ?
+        updated_at = UTC_TIMESTAMP(6) WHERE conversation_id = ?
       `, [turn.conversationId]);
       return true;
     });
@@ -161,32 +161,32 @@ export class AgentStore {
 
   list(subject) {
     return rows(this.pool, `
-      SELECT id, title FROM xme_agent_conversation WHERE customer_id = ?
-      ORDER BY updated_at DESC, id DESC LIMIT 100
+      SELECT conversation_id AS id, title FROM xme_agent_conversation WHERE customer_id = ?
+      ORDER BY updated_at DESC, conversation_id DESC LIMIT 100
     `, [subject.customerId]);
   }
 
   async history(subject, conversationId) {
     const [conversation] = await rows(this.pool, `
-      SELECT id FROM xme_agent_conversation WHERE id = ? AND customer_id = ?
+      SELECT conversation_id FROM xme_agent_conversation WHERE conversation_id = ? AND customer_id = ?
     `, [conversationId, subject.customerId]);
     if (!conversation) throw new RequestError(404, "conversation_not_found");
     const history = await rows(this.pool, `
       SELECT ${turnFields} FROM xme_agent_turn WHERE conversation_id = ?
-      ORDER BY created_at DESC, id DESC LIMIT 100
+      ORDER BY created_at DESC, request_id DESC LIMIT 100
     `, [conversationId]);
     return history.reverse();
   }
 
   newAttempt({ id, requestId, periodId, stage, modelId }) {
     return rows(this.pool, `
-      INSERT INTO xme_agent_model_attempt(id, request_id, period_id, stage, model_id, created_at)
+      INSERT INTO xme_agent_model_attempt(attempt_id, request_id, period_id, stage, model_id, created_at)
       VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(6))
     `, [id, requestId, periodId, stage, modelId]);
   }
 
   recordGeneration(id, generationId) {
-    return rows(this.pool, "UPDATE xme_agent_model_attempt SET generation_id = ? WHERE id = ? AND generation_id IS NULL",
+    return rows(this.pool, "UPDATE xme_agent_model_attempt SET generation_id = ? WHERE attempt_id = ? AND generation_id IS NULL",
       [generationId, id]);
   }
 
@@ -196,25 +196,25 @@ export class AgentStore {
       SET outcome = IF(outcome = 'in_progress', ?, outcome),
           input_tokens = COALESCE(?, input_tokens), output_tokens = COALESCE(?, output_tokens),
           amount_usd = COALESCE(amount_usd, ?)
-      WHERE id = ?
+      WHERE attempt_id = ?
     `, [outcome, inputTokens, outputTokens, amountUsd, id]);
   }
 
   pendingAttempts() {
     return rows(this.pool, `
-      SELECT id, request_id AS requestId, period_id AS periodId, stage,
+      SELECT attempt_id AS id, request_id AS requestId, period_id AS periodId, stage,
              model_id AS modelId, generation_id AS generationId, input_tokens AS inputTokens,
              output_tokens AS outputTokens, CAST(amount_usd AS CHAR) AS amountUsd
       FROM xme_agent_model_attempt
       WHERE charged_at IS NULL AND (amount_usd IS NOT NULL OR
           (generation_id IS NOT NULL AND created_at < TIMESTAMPADD(SECOND, -120, UTC_TIMESTAMP(6))))
-      ORDER BY created_at, id
+      ORDER BY created_at, attempt_id
     `);
   }
 
   charged(id) {
     return rows(this.pool, `
-      UPDATE xme_agent_model_attempt SET charged_at = COALESCE(charged_at, UTC_TIMESTAMP(6)) WHERE id = ?
+      UPDATE xme_agent_model_attempt SET charged_at = COALESCE(charged_at, UTC_TIMESTAMP(6)) WHERE attempt_id = ?
     `, [id]);
   }
 }

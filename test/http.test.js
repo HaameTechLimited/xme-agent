@@ -189,7 +189,7 @@ const question = (message, conversationId) => ({ clientMessageId: randomUUID(), 
 const modelNames = (state) => state.models.map(({ model }) => model);
 const integration = (name, run) => test(name, async (t) => run(await fixture(t)));
 
-async function assertSchemaDefaults(db) {
+async function assertSchema(db) {
   const [[schema]] = await db.query(`
     SELECT DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation
     FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = DATABASE()
@@ -200,10 +200,20 @@ async function assertSchemaDefaults(db) {
   `);
   assert.equal(tables.length, 5);
   assert(tables.every(({ collation }) => collation === "utf8mb3_general_ci"));
+  const [primaryKeys] = await db.query(`
+    SELECT COLUMN_TYPE AS type, EXTRA AS extra FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'id' AND COLUMN_KEY = 'PRI'
+  `);
+  assert.equal(primaryKeys.length, tables.length);
+  assert(primaryKeys.every(({ type, extra }) => type === "bigint unsigned" && extra === "auto_increment"));
+  const [foreignKeys] = await db.query(`
+    SELECT CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE()
+  `);
+  assert.deepEqual(foreignKeys, []);
 }
 
-integration("默认字符集符合租户库约定，带表情的会话文本可往返读取", async ({ chat, get, pool }) => {
-  await assertSchemaDefaults(pool);
+integration("表结构符合租户库约定，带表情的会话文本可往返读取", async ({ chat, get, pool }) => {
+  await assertSchema(pool);
   const message = "怎样打开帮助中心？🙂";
   const { events: frames } = await chat(question(message));
   assert.equal(frames.at(-1).event, "done");
@@ -236,6 +246,7 @@ integration("简单余额直接交付卡片，只结算守卫，重送和追问�
   const path = `/internal/agent/conversations/${conversationId}/messages`;
   assert.equal((await (await get(path)).json()).length, 4);
   assert.equal((await get(path, { "X-Customer-Id": "other-customer" })).status, 404);
+  assert.equal((await get(path, { "X-Customer-Id": customer.toUpperCase() })).status, 404);
   assert.equal((await get(path, { Authorization: "Bearer wrong" })).status, 401);
   assert.equal((await chat({ ...input, message: "different" })).status, 409);
 });
@@ -469,7 +480,7 @@ integration("每轮使用平台和租户配置快照，下一轮读取新版且�
   assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /租户乙口径/);
   assert.deepEqual([...new Set(state.saasPaths.map((path) => path.split("/")[4]))], [tenant]);
 
-  const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE id = ?", [last.data.requestId]);
+  const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE request_id = ?", [last.data.requestId]);
   assert.deepEqual(rows[0].result.configVersions, { platform: "platform-v1", tenant: "tenant-v1" });
 });
 
@@ -484,7 +495,7 @@ integration("租户知识只提供给当轮推理，停用后跨轮和旧会话�
   assert.doesNotMatch(promptMessages(state, "test/guard")[0], /蓝鲸入口/);
   const [snapshot] = await pool.query("SELECT entries FROM xme_agent_pi_session");
   assert.equal(snapshot.length, 0);
-  const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE id = ?", [first.events.at(-1).data.requestId]);
+  const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE request_id = ?", [first.events.at(-1).data.requestId]);
   assert.deepEqual(rows[0].result.knowledgeRefs, ["kb-a-1"]);
   assert.match(rows[0].result.text, /蓝鲸入口/);
 
