@@ -1,7 +1,7 @@
 import { createRuntime } from "./runtime.js";
 import { reconcileAttempts } from "./models.js";
 
-const runtime = createRuntime();
+const runtime = await createRuntime();
 try {
   await runtime.store.ready();
   await reconcileAttempts({

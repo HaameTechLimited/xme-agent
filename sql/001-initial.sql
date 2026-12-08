@@ -66,3 +66,9 @@ INSERT INTO sys_config (config_name, config_key, config_value, config_type, crea
 SELECT 'XME 登录网关服务凭据', 'sys.internal.xme.gateway.service-token', '', 'Y', 'admin', NOW(), 'CRM 登录网关与 XME 通信'
 FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM sys_config WHERE config_key = 'sys.internal.xme.gateway.service-token');
+
+-- Set a separate credential for XME calls to CRM Client.
+INSERT INTO sys_config (config_name, config_key, config_value, config_type, create_by, create_time, remark)
+SELECT 'XME 调用 CRM Client 服务凭据', 'sys.internal.xme.client.service-token', '', 'Y', 'admin', NOW(), 'XME 与 CRM Client 通信'
+FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM sys_config WHERE config_key = 'sys.internal.xme.client.service-token');

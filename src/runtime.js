@@ -14,11 +14,10 @@ function deploymentBinding(environment = process.env) {
   return { saasTenantId, databaseUrl: required(environment, "DATABASE_URL") };
 }
 
-export function createRuntime(environment = process.env) {
+export async function createRuntime(environment = process.env) {
   const config = {
     ...deploymentBinding(environment),
     crmUrl: required(environment, "CRM_ADAPTER_URL"),
-    crmToken: required(environment, "CRM_ADAPTER_TOKEN"),
     saasUrl: required(environment, "SAAS_ADAPTER_URL"),
     saasToken: required(environment, "SAAS_ADAPTER_TOKEN"),
     routerUrl: environment.OPENROUTER_BASE_URL ?? "https://openrouter.ai/api/v1",
@@ -27,6 +26,13 @@ export function createRuntime(environment = process.env) {
     port: Number(environment.PORT ?? 8092),
   };
   const pool = createPool({ uri: config.databaseUrl, connectTimeout: 5000, connectionLimit: 10, queueLimit: 50 });
-  return { config, pool, store: new AgentStore(pool), upstreams: createUpstreams(config),
-    router: createOpenRouter(config.routerUrl, config.routerKey) };
+  const store = new AgentStore(pool);
+  try {
+    config.crmToken = await store.clientToken();
+    return { config, pool, store, upstreams: createUpstreams(config),
+      router: createOpenRouter(config.routerUrl, config.routerKey) };
+  } catch (error) {
+    await pool.end();
+    throw error;
+  }
 }

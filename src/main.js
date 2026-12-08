@@ -1,20 +1,23 @@
+import { RequestError } from "./errors.js";
 import { createHttpServer } from "./http.js";
 import { createRuntime } from "./runtime.js";
 import { createTurnService } from "./turn.js";
 
-const runtime = createRuntime();
-const { store, config, pool } = runtime;
+let runtime;
 let gatewayToken;
 try {
-  await store.ready();
-  gatewayToken = await store.gatewayToken();
+  runtime = await createRuntime();
+  await runtime.store.ready();
+  gatewayToken = await runtime.store.gatewayToken();
+  if (gatewayToken === runtime.config.crmToken) throw new RequestError(503, "xme_service_tokens_reused");
 } catch (error) {
-  await pool.end();
+  await runtime?.pool.end();
   console.error("xme_agent_start_failed", error.code ?? error.name);
   process.exitCode = 1;
 }
 
 if (!process.exitCode) {
+  const { store, config, pool } = runtime;
   const server = createHttpServer({ store, turns: createTurnService(runtime), gatewayToken });
   server.listen(config.port, config.host, () => console.info("xme_agent_listening", config.port));
 

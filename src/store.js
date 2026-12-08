@@ -34,13 +34,19 @@ export class AgentStore {
     await rows(this.pool, "SELECT conversation_id FROM xme_agent_pi_session LIMIT 0");
   }
 
-  async gatewayToken() {
-    const configs = await rows(this.pool, `
-      SELECT config_value AS token FROM sys_config WHERE config_key = 'sys.internal.xme.gateway.service-token'
-    `);
+  gatewayToken() {
+    return this.#serviceToken("sys.internal.xme.gateway.service-token", "gateway_token_unconfigured");
+  }
+
+  clientToken() {
+    return this.#serviceToken("sys.internal.xme.client.service-token", "crm_adapter_token_unconfigured");
+  }
+
+  async #serviceToken(key, errorCode) {
+    const configs = await rows(this.pool, "SELECT config_value AS token FROM sys_config WHERE config_key = ?", [key]);
     const token = configs[0]?.token;
     if (configs.length !== 1 || typeof token !== "string" || token.length < 32 || /[^!-~]/.test(token)) {
-      throw new RequestError(503, "gateway_token_unconfigured");
+      throw new RequestError(503, errorCode);
     }
     return token;
   }

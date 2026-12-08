@@ -23,6 +23,8 @@ const tenant = "sandbox-a";
 const customer = "test-customer";
 const gatewayKey = "sys.internal.xme.gateway.service-token";
 const gatewaySecret = "gateway-test-1234567890-synthetic-only";
+const clientKey = "sys.internal.xme.client.service-token";
+const clientSecret = "client-test-1234567890-synthetic-only";
 const xmeTables = ["xme_agent_pi_session", "xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"];
 const expectedTools = [
   "get_wallets", "get_trading_accounts", "get_trading_details", "get_fund_audit_records",
@@ -74,6 +76,7 @@ async function fixture(t) {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test", "Requires a dedicated xme_agent_test database");
   const pool = createPool({ uri: databaseUrl, connectionLimit: 8 });
   await pool.execute("UPDATE sys_config SET config_value = ? WHERE config_key = ?", [gatewaySecret, gatewayKey]);
+  await pool.execute("UPDATE sys_config SET config_value = ? WHERE config_key = ?", [clientSecret, clientKey]);
   for (const table of xmeTables) {
     await pool.query(`DELETE FROM ${table}`);
   }
@@ -116,7 +119,7 @@ async function fixture(t) {
       if (url.pathname.startsWith("/internal/mcp/tools/")) {
         const tool = url.pathname.split("/").at(-1);
         assert(expectedTools.includes(tool));
-        assert.equal(request.headers.authorization, "Bearer crm-token");
+        assert.equal(request.headers.authorization, `Bearer ${clientSecret}`);
         state.clientToolCalls.push({ tool, parameters: Object.fromEntries(url.searchParams), customer: request.headers["x-customer-id"] });
         state.lookups.push(request.headers["x-customer-id"]);
         if (state.denyBalances) return json(response, {}, 403);
@@ -179,7 +182,7 @@ async function fixture(t) {
   const store = new AgentStore(pool);
   const router = createOpenRouter(baseUrl + "/api/v1", "test-key");
   const upstreams = createUpstreams({
-    saasTenantId: tenant, crmUrl: baseUrl, crmToken: "crm-token", saasUrl: baseUrl, saasToken: "saas-token",
+    saasTenantId: tenant, crmUrl: baseUrl, crmToken: await store.clientToken(), saasUrl: baseUrl, saasToken: "saas-token",
   });
   const runtime = { store, router, upstreams };
   const newServer = async () => createHttpServer({
@@ -226,6 +229,15 @@ integration("前台网关密钥从租户库读取，重启后使用轮换值", a
   await restart();
   assert.equal((await get(path)).status, 401);
   assert.equal((await get(path, { Authorization: `Bearer ${next}` })).status, 200);
+});
+
+integration("CRM Client 读取独立配置键，网关密钥不能作为缺省值", async ({ pool, runtime, chat, state }) => {
+  await pool.execute("UPDATE sys_config SET config_value = '' WHERE config_key = ?", [clientKey]);
+  await assert.rejects(runtime.store.clientToken(), { code: "crm_adapter_token_unconfigured" });
+  await pool.execute("UPDATE sys_config SET config_value = ? WHERE config_key = ?", [clientSecret, clientKey]);
+  const reply = await chat(question("我尾号 2048 的交易账户现在有多少余额？"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert(state.clientToolCalls.some(({ tool }) => tool === "get_trading_accounts"));
 });
 
 async function assertSchema(db) {
