@@ -4,8 +4,8 @@ import { addKnowledge, answerPrompt, guardPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 
-async function generate({ question, history, entries, modelRun, router, config, signal, onDelta, tools, knowledge }) {
-  const { session, sessionManager, unsubscribe: unsubscribeCompaction } = await openPiSession({
+async function generate({ question, history, entries, modelRun, router, config, signal, onDelta, tools, knowledge, saveCheckpoint }) {
+  const pi = await openPiSession({
     modelRun,
     modelRuntime: await router.sessionRuntime(),
     entries,
@@ -13,7 +13,9 @@ async function generate({ question, history, entries, modelRun, router, config, 
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
     prepareReasoning: (context) => addKnowledge(context, knowledge),
+    restricted: tools.usesPrivateData || knowledge.length > 0,
   });
+  const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
   session.agent.finishTurn = async (turn, turnSignal) => {
     const decision = await finishSessionTurn?.(turn, turnSignal);
@@ -34,8 +36,7 @@ async function generate({ question, history, entries, modelRun, router, config, 
     signal.throwIfAborted();
     if (tools.failure) throw tools.failure;
     if (!message || message.stopReason === "error" || message.stopReason === "aborted") {
-      const known = ["credit_exhausted", "saas_unavailable", "model_call_limit"].find((code) => message?.errorMessage === code);
-      throw new RequestError(503, known ?? "model_unavailable");
+      throw modelRun.requestFailure ?? new RequestError(503, "model_unavailable");
     }
     const text = textOf(message).trim();
     if (!text) throw new RequestError(503, "model_unavailable");
@@ -43,10 +44,10 @@ async function generate({ question, history, entries, modelRun, router, config, 
       text,
       references: tools.references,
       knowledgeRefs: knowledge.map(({ ref }) => ref),
-      sessionEntries: tools.usesPrivateData || knowledge.length > 0
-        ? undefined : [sessionManager.getHeader(), ...sessionManager.getEntries()],
+      sessionEntries: pi.snapshot(),
     };
   } finally {
+    saveCheckpoint(pi.checkpoint);
     unsubscribe();
     unsubscribeCompaction();
     signal.removeEventListener("abort", abortAgent);
@@ -81,6 +82,7 @@ export function createTurnService({ store, upstreams, router }) {
       let emitted = "";
       let status = "completed";
       let result;
+      let checkpoint;
       try {
         const history = (await store.history(subject, turn.conversationId)).filter(({ id }) => id !== turn.id);
         const previous = history.findLast((old) => old.status === "completed" && old.result?.selected)?.result.selected;
@@ -103,6 +105,7 @@ export function createTurnService({ store, upstreams, router }) {
             ]);
             result = await generate({
               question, history, modelRun, router, config, signal, entries, tools, knowledge,
+              saveCheckpoint: (entries) => { checkpoint = entries; },
               onDelta(delta) {
                 if (signal.aborted) return;
                 emitted += delta;
@@ -117,7 +120,7 @@ export function createTurnService({ store, upstreams, router }) {
         status = emitted || signal.aborted ? "interrupted" : "failed";
         result = { text: emitted, code: signal.aborted ? "request_interrupted" : errorCode(error) };
       }
-      const { sessionEntries, ...reply } = result;
+      const { sessionEntries = checkpoint, ...reply } = result;
       const configVersions = { platform: config.platform.version, tenant: config.tenant.version };
       if (!await store.finish(turn, status, { ...reply, configVersions }, sessionEntries)) {
         return { ...turn, status: "interrupted", result: { code: "request_interrupted" }, streamed: emitted.length > 0 };

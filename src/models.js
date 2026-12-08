@@ -61,11 +61,11 @@ export function createOpenRouter(baseUrl, apiKey) {
   };
 }
 
-function failedMessage(model, error, signal) {
+function failedMessage(model, code, signal) {
   return {
     role: "assistant", api: model.api, provider: model.provider, model: model.id,
     content: [], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: noCost },
-    stopReason: signal.aborted ? "aborted" : "error", errorMessage: error.code ?? "model_unavailable", timestamp: Date.now(),
+    stopReason: signal.aborted ? "aborted" : "error", errorMessage: code ?? "model_unavailable", timestamp: Date.now(),
   };
 }
 
@@ -77,7 +77,9 @@ async function settle(store, upstreams, charge) {
 export function createModelRun({ turn, settings, signal, store, upstreams, router }) {
   let remaining = 7;
   let accountingFailure;
-  const firstModel = router.model(settings.reasoningModels[0]);
+  let requestFailure;
+  let reasoningIndex = 0;
+  const models = settings.reasoningModels.map((id) => router.model(id));
 
   async function attempt(model, context, stage, onEvent, callSignal = signal, maxTokens) {
     callSignal.throwIfAborted();
@@ -96,6 +98,7 @@ export function createModelRun({ turn, settings, signal, store, upstreams, route
     const timeout = AbortSignal.timeout(stage === "guard" ? 5000 : 20000);
     const providerSignal = AbortSignal.any([callSignal, timeout]);
     let message;
+    let requestError;
     try {
       const upstream = router.send(model, context, {
         signal: providerSignal,
@@ -109,7 +112,8 @@ export function createModelRun({ turn, settings, signal, store, upstreams, route
       }
       message = await upstream.result();
     } catch (error) {
-      message = failedMessage(model, error, providerSignal);
+      if (error instanceof RequestError) requestError = error;
+      message = failedMessage(model, error?.code, providerSignal);
     }
     await captureGeneration(message.responseId);
     const { usage } = message;
@@ -126,13 +130,15 @@ export function createModelRun({ turn, settings, signal, store, upstreams, route
       accountingFailure = error;
       throw error;
     }
+    if (requestError) throw requestError;
     const retryable = !callSignal.aborted && (timeout.aborted
       || (message.stopReason === "error" && /^5\d\d(?:\D|$)/.test(message.errorMessage ?? "")));
     return { message, retryable };
   }
 
   return {
-    firstModel,
+    firstModel: models[0],
+    get requestFailure() { return requestFailure; },
 
     async guard(question, reference, systemPrompt) {
       const context = normalizeContext({
@@ -152,11 +158,14 @@ export function createModelRun({ turn, settings, signal, store, upstreams, route
     stream(model, context, options, stage) {
       const stream = createAssistantMessageEventStream();
       const callSignal = options?.signal ? AbortSignal.any([signal, options.signal]) : signal;
+      const reasoning = stage === "reasoning";
+      if (reasoning) requestFailure = undefined;
       async function run() {
         let final;
         let started = false;
-        const models = stage === "compaction" ? [model] : settings.reasoningModels.map((id) => router.model(id));
-        for (const candidate of models) {
+        const candidates = models.slice(reasoningIndex);
+        if (!reasoning) candidates.push(...models.slice(0, reasoningIndex));
+        for (const candidate of candidates) {
           let producedText = false;
           const result = await attempt(candidate, context, stage, (event) => {
             if (event.type !== "text_delta") return;
@@ -168,13 +177,23 @@ export function createModelRun({ turn, settings, signal, store, upstreams, route
             stream.push(event);
           }, callSignal, options?.maxTokens);
           final = result.message;
-          if (producedText || !result.retryable) break;
+          if (!producedText && result.retryable) continue;
+          if (reasoning && final.stopReason !== "error" && final.stopReason !== "aborted"
+              && (textOf(final) || final.content.some(({ type }) => type === "toolCall"))) {
+            reasoningIndex = models.indexOf(candidate);
+          }
+          break;
         }
         return final;
       }
       void run().then(
         (message) => stream.end(message),
-        (error) => stream.end(failedMessage(model, error, callSignal)),
+        (error) => {
+          // Pi can skip failed compaction and continue the answer.
+          const failure = error instanceof RequestError ? error : undefined;
+          if (failure && (reasoning || !requestFailure)) requestFailure = failure;
+          stream.end(failedMessage(model, failure?.code, callSignal));
+        },
       );
       return stream;
     },

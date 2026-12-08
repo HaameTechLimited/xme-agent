@@ -4,6 +4,10 @@ const tradingWords = /账户|账号|尾号|account|ending in/i;
 const walletWords = /钱包|wallet/i;
 const balanceWords = /余额|balance/i;
 const comparisonWords = /对比|比较|解释|compare|explain/i;
+const conceptWords = /什么是|是什么|什么意思|定义|概念|含义|(?:怎么|如何)(?:查|看)|\b(?:define|definition|meaning)\b/i;
+const balanceDefinition = /\bwhat(?: is|'s) (?:an? )?(?:account )?balance[?.!]*$/i;
+const balanceLookupWords = /查|看看|看一下|显示|多少|还剩|我的|本人|当前|现在|\b(?:check|show|look up|how much|my|current)\b/i;
+const balanceShortcut = /^(?:(?:(?:交易)?账户|账号|钱包)?余额|(?:(?:account|wallet) )?balance)[?？]*$/i;
 const followUpWords = /这(?:个|一)?|那(?:个|一)?|\bit\b|\bthat\b/i;
 const accountSuffix = /(?:尾号|ending in)\s*[:：]?\s*(\d{4})(?!\d)/i;
 
@@ -27,8 +31,16 @@ function visibleBalance({ suffix, currency, balance, dataTime }) {
   return { suffix, currency, balance, dataTime };
 }
 
-function isComparison(question) {
-  return comparisonWords.test(question) && (balanceWords.test(question) || tradingWords.test(question) || walletWords.test(question));
+function balanceIntent(question) {
+  if (conceptWords.test(question) || balanceDefinition.test(question)) return null;
+  if (comparisonWords.test(question) && (balanceWords.test(question) || tradingWords.test(question) || walletWords.test(question))) {
+    return "comparison";
+  }
+  const namedBalance = balanceWords.test(question) && (balanceLookupWords.test(question) || accountSuffix.test(question));
+  if (namedBalance || balanceShortcut.test(question.trim())) {
+    return "direct";
+  }
+  return null;
 }
 
 async function directBalance(question, previous, fetchBalances) {
@@ -74,63 +86,46 @@ async function directBalance(question, previous, fetchBalances) {
   };
 }
 
-const toolRegistry = [
-  {
-    definition: comparisonTool,
-    matches: (question) => balanceWords.test(question) || isComparison(question),
-    shouldOffer: isComparison,
-    directReply: directBalance,
-    usesPrivateData: true,
-    async execute({ kind, suffix, currency }, fetchBalances, signal, references) {
+function createBalanceTool({ fetchBalances, signal, references, onFailure }) {
+  return {
+    ...comparisonTool,
+    async execute(_callId, { kind, suffix, currency }, toolSignal) {
       try {
-        const matches = (await fetchBalances(kind, signal)).filter((account) =>
+        const scopedSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
+        const matches = (await fetchBalances(kind, scopedSignal)).filter((account) =>
           (!suffix || account.suffix === suffix) && (!currency || account.currency === currency)).slice(0, 12);
         for (const { ref } of matches) references.set(`${kind}/${ref}`, { kind, ref });
         return { content: [{ type: "text", text: JSON.stringify(matches.map(visibleBalance)) }], details: {} };
-      } catch {
-        throw new RequestError(503, "crm_balance_unavailable");
+      } catch (error) {
+        const failure = error instanceof RequestError && error.code !== "crm_unavailable"
+          ? error : new RequestError(503, "crm_balance_unavailable");
+        onFailure(failure);
+        throw failure;
       }
     },
-  },
-];
-
-// Callers that predate tool configuration keep their original balance capability.
-const legacyTools = [comparisonTool.name];
+  };
+}
 
 export function createTurnTools({ question, config, fetchBalances, signal }) {
-  const matching = toolRegistry.filter(({ matches }) => matches(question));
-  const platformNames = config.platform.toolNames ?? legacyTools;
-  const tenantNames = config.tenant.toolNames ?? legacyTools;
-  const enabled = matching.filter(({ definition: { name } }) => platformNames.includes(name) && tenantNames.includes(name));
-  const offered = enabled.filter(({ shouldOffer }) => shouldOffer(question));
+  const intent = balanceIntent(question);
+  // Omitted tool lists preserve the balance capability for older configurations.
+  const enabled = [config.platform, config.tenant].every(({ toolNames }) => toolNames?.includes(comparisonTool.name) ?? true);
   const references = new Map();
   let failure;
-  const definitions = offered.map(({ definition, execute }) => ({
-    ...definition,
-    async execute(_callId, args, toolSignal) {
-      try {
-        return await execute(args, fetchBalances, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal, references);
-      } catch (error) {
-        failure = error;
-        throw error;
-      }
-    },
-  }));
+  const definitions = enabled && intent === "comparison" ? [createBalanceTool({
+    fetchBalances, signal, references, onFailure(error) { failure = error; },
+  })] : [];
 
   return {
     definitions,
-    usesPrivateData: offered.some(({ usesPrivateData }) => usesPrivateData),
+    usesPrivateData: definitions.length > 0,
     get failure() { return failure; },
     get references() { return [...references.values()]; },
 
     async directReply(previous) {
-      if (matching.length > 0 && enabled.length === 0) return { text: "当前未开放此项查询。" };
-      for (const item of enabled) {
-        if (item.shouldOffer(question)) continue;
-        const result = await item.directReply(question, previous, fetchBalances);
-        if (result) return result;
-      }
-      return null;
+      if (!intent) return null;
+      if (!enabled) return { text: "当前未开放此项查询。" };
+      return intent === "direct" ? directBalance(question, previous, fetchBalances) : null;
     },
   };
 }
