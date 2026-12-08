@@ -63,6 +63,6 @@ CREATE TABLE IF NOT EXISTS xme_agent_pi_session (
 
 -- Set this tenant's gateway credential before starting XME.
 INSERT INTO sys_config (config_name, config_key, config_value, config_type, create_by, create_time, remark)
-SELECT 'Agent 内部服务凭据', 'sys.internal.agent.service-token', '', 'Y', 'admin', NOW(), 'CRM 登录网关与 XME 通信'
+SELECT 'XME 登录网关服务凭据', 'sys.internal.xme.gateway.service-token', '', 'Y', 'admin', NOW(), 'CRM 登录网关与 XME 通信'
 FROM DUAL
-WHERE NOT EXISTS (SELECT 1 FROM sys_config WHERE config_key = 'sys.internal.agent.service-token');
+WHERE NOT EXISTS (SELECT 1 FROM sys_config WHERE config_key = 'sys.internal.xme.gateway.service-token');

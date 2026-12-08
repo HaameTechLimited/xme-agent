@@ -6,7 +6,7 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一 `SAAS_TENANT_ID`、租户数据库和 CRM Client 地址。用 [.env.example](.env.example) 配置进程环境。
 
-启动前，在已初始化的 CRM 租户库中执行 [001-initial.sql](sql/001-initial.sql)。脚本创建五张 XME 表，并在 `sys_config` 预留 `sys.internal.agent.service-token`。为该配置填入至少 32 位可见 ASCII 的独立随机密钥。XME 启动时读取，轮换后重启各副本。租户库默认字符集为 `utf8mb3`，排序规则为 `utf8mb3_general_ci`。
+启动前，在已初始化的 CRM 租户库中执行 [001-initial.sql](sql/001-initial.sql)。脚本创建五张 XME 表，并在 `sys_config` 预留 `sys.internal.xme.gateway.service-token`。为该配置填入至少 32 位可见 ASCII 的独立随机密钥。XME 启动时读取，轮换后重启各副本。租户库默认字符集为 `utf8mb3`，排序规则为 `utf8mb3_general_ci`。
 
 ```sh
 npm ci --ignore-scripts

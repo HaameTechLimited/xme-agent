@@ -36,7 +36,7 @@ export class AgentStore {
 
   async gatewayToken() {
     const configs = await rows(this.pool, `
-      SELECT config_value AS token FROM sys_config WHERE config_key = 'sys.internal.agent.service-token'
+      SELECT config_value AS token FROM sys_config WHERE config_key = 'sys.internal.xme.gateway.service-token'
     `);
     const token = configs[0]?.token;
     if (configs.length !== 1 || typeof token !== "string" || token.length < 32 || /[^!-~]/.test(token)) {

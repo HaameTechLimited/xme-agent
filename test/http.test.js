@@ -21,7 +21,7 @@ const settings = {
 const crmSettings = { enabled: true, version: "1", guardRules: "", systemPrompt: "" };
 const tenant = "sandbox-a";
 const customer = "test-customer";
-const gatewayKey = "sys.internal.agent.service-token";
+const gatewayKey = "sys.internal.xme.gateway.service-token";
 const gatewaySecret = "gateway-test-1234567890-synthetic-only";
 const xmeTables = ["xme_agent_pi_session", "xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"];
 const expectedTools = [
@@ -217,6 +217,9 @@ integration("前台网关密钥从租户库读取，重启后使用轮换值", a
   const path = "/internal/agent/conversations";
   assert.equal((await get(path)).status, 200);
   await pool.execute("UPDATE sys_config SET config_value = '' WHERE config_key = ?", [gatewayKey]);
+  await pool.execute(`
+    INSERT IGNORE INTO sys_config (config_key, config_value) VALUES ('sys.internal.agent.service-token', ?)
+  `, [gatewaySecret]);
   await assert.rejects(runtime.store.gatewayToken(), { code: "gateway_token_unconfigured" });
   const next = "next-gateway-test-1234567890-synthetic-only";
   await pool.execute("UPDATE sys_config SET config_value = ? WHERE config_key = ?", [next, gatewayKey]);
