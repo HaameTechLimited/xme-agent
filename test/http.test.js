@@ -382,24 +382,20 @@ integration("营业开关和用户频控在模型前执行", async ({ chat, stat
   assert.deepEqual(modelNames(state), ["test/guard"]);
 });
 
-integration("完整 SDK 恢复同会话及旧版历史，新会话从当前问题开始", async ({ chat, pool, restart, state }) => {
-  const initial = await chat(question("旧版会话中的页面入口在哪里？"));
+integration("重启后恢复当前会话的 Pi 快照，新会话从当前问题开始", async ({ chat, get, pool, restart, state }) => {
+  assert.equal((await get("/readyz")).status, 200);
+  const initial = await chat(question("页面入口在哪里？"));
   assert.equal(initial.events.at(-1).event, "done");
   const { conversationId } = initial.events.at(-1).data;
-  // Simulate an existing conversation created before the Pi session migration.
-  await pool.execute("DELETE FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
-  assert.equal((await chat(question("同一个页面怎么返回？", conversationId))).events.at(-1).event, "done");
-  const [snapshots] = await pool.query("SELECT entries FROM xme_agent_pi_session");
+  const [snapshots] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
   assert.equal(snapshots.length, 1);
-  assert(snapshots[0].entries.some(({ type, message }) =>
-    type === "message" && message.role === "user" && message.content === "旧版会话中的页面入口在哪里？"));
-  await restart();
+  assert.match(JSON.stringify(snapshots[0].entries), /页面入口在哪里/);
 
-  assert.equal((await chat(question("重启以后呢？", conversationId))).events.at(-1).event, "done");
-  assert(JSON.stringify(state.models.at(-1).messages).includes("同一个页面怎么返回？"));
-  assert(JSON.stringify(state.models.at(-1).messages).includes("旧版会话中的页面入口在哪里？"));
+  await restart();
+  assert.equal((await chat(question("同一个页面怎么返回？", conversationId))).events.at(-1).event, "done");
+  assert.match(JSON.stringify(state.models.at(-1).messages), /页面入口在哪里/);
   assert.equal((await chat(question("开启一个无关的新会话"))).events.at(-1).event, "done");
-  assert(!JSON.stringify(state.models.at(-1).messages).includes("旧版会话中的页面入口在哪里？"));
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /页面入口在哪里/);
 });
 
 async function seedLongSession(pool, conversationId) {

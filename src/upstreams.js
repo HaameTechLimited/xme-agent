@@ -144,20 +144,11 @@ export function createUpstreams(config) {
 
     async authorizeDelivery(subject, references, signal) {
       if (references.length === 0) return;
-      const current = new Map();
       const access = await crmAccess(subject, signal);
       if (!access.enabled) throw new RequestError(403, "agent_disabled");
-      for (const reference of references) {
-        // Balance cards use the account ID and older snapshots still store the same kind/ref shape.
-        const tool = reference.tool ?? (reference.kind === "wallet" ? "get_wallets" : "get_trading_accounts");
-        const parameters = reference.parameters ?? {};
-        const key = JSON.stringify([tool, parameters]);
-        if (!current.has(key)) {
-          const result = await clientTool(subject, tool, parameters, signal);
-          current.set(key, new Set(resultIds(result)));
-        }
-        const ids = reference.ids ?? [reference.ref];
-        if (ids.some((id) => !current.get(key).has(id))) {
+      for (const { tool, parameters, ids } of references) {
+        const visible = new Set(resultIds(await clientTool(subject, tool, parameters, signal)));
+        if (ids.some((id) => !visible.has(id))) {
           throw new RequestError(403, "account_access_denied");
         }
       }

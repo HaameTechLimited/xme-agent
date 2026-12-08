@@ -2,10 +2,10 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 
 const maxSnapshotBytes = 512 * 1024;
 
-function appendTextTurn(manager, question, answer, model) {
-  manager.appendMessage({ role: "user", content: question, timestamp: 0 });
+function appendRestrictedTurn(manager, model) {
+  manager.appendMessage({ role: "user", content: "上一轮是一次受限查询。", timestamp: 0 });
   manager.appendMessage({
-    role: "assistant", content: [{ type: "text", text: answer }],
+    role: "assistant", content: [{ type: "text", text: "上一轮的详细内容未保留，需要时请重新查询。" }],
     api: model.api, provider: model.provider, model: model.id,
     stopReason: "stop", timestamp: 0,
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -51,16 +51,9 @@ function snapshot(manager) {
   return [header, ...retained.map((entry, index) => ({ ...entry, parentId: retained[index - 1]?.id ?? null }))];
 }
 
-export async function openPiSession({ modelRun, modelRuntime, entries, history, systemPrompt, tools, prepareReasoning, restricted }) {
+export async function openPiSession({ modelRun, modelRuntime, entries, systemPrompt, tools, prepareReasoning, restricted }) {
   const cwd = process.cwd();
   const sessionManager = SessionManager.inMemory(cwd, undefined, entries);
-  if (!entries) {
-    for (const turn of history) {
-      if (turn.status !== "completed" || !turn.result?.text || turn.result.references?.length
-          || turn.result.knowledgeRefs?.length || turn.result.card) continue;
-      appendTextTurn(sessionManager, turn.question, turn.result.text, modelRun.firstModel);
-    }
-  }
   const safeBase = snapshot(sessionManager);
 
   const settingsManager = SettingsManager.inMemory({
@@ -102,7 +95,7 @@ export async function openPiSession({ modelRun, modelRuntime, entries, history, 
     snapshot() {
       if (!restricted()) return snapshot(sessionManager);
       const safe = SessionManager.inMemory(cwd, undefined, [...(checkpoint ?? safeBase)]);
-      appendTextTurn(safe, "上一轮是一次受限查询。", "上一轮的详细内容未保留，需要时请重新查询。", modelRun.firstModel);
+      appendRestrictedTurn(safe, modelRun.firstModel);
       return snapshot(safe);
     },
   };

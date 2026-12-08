@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { RequestError } from "./errors.js";
-import { legacyTenantTables } from "./schema.js";
 
 const turnFields = "request_id AS id, conversation_id AS conversationId, question, status, response_payload AS result";
 
@@ -33,7 +32,6 @@ export class AgentStore {
     await rows(this.pool, "SELECT conversation_id FROM xme_agent_conversation LIMIT 0");
     await rows(this.pool, "SELECT attempt_id FROM xme_agent_model_attempt LIMIT 0");
     await rows(this.pool, "SELECT conversation_id FROM xme_agent_pi_session LIMIT 0");
-    if ((await legacyTenantTables(this.pool)).length > 0) throw new Error("xme_agent_schema_requires_migration");
   }
 
   async recoverExpired(db, id, requestId) {

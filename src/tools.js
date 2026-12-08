@@ -75,7 +75,8 @@ async function directBalance(question, previous, fetchBalances, enabled) {
   const usePrevious = previous && followUpWords.test(question) && !accountSuffix.test(question)
     && (!wallet || previous.kind === "wallet") && (!trading || previous.kind === "trading");
   const kind = usePrevious ? previous.kind : wallet === trading ? null : wallet ? "wallet" : "trading";
-  if ((!enabled(WALLET) && !enabled(TRADING)) || (kind && !enabled(kind === "wallet" ? WALLET : TRADING))) {
+  const tool = kind === "wallet" ? WALLET : TRADING;
+  if ((!enabled(WALLET) && !enabled(TRADING)) || (kind && !enabled(tool))) {
     return { text: "当前未开放此项查询。" };
   }
   if (!kind) {
@@ -86,7 +87,7 @@ async function directBalance(question, previous, fetchBalances, enabled) {
   }
   let matches = await fetchBalances(kind);
   const suffix = question.match(accountSuffix)?.[1];
-  if (usePrevious) matches = matches.filter(({ ref }) => ref === previous.ref);
+  if (usePrevious) matches = matches.filter(({ id }) => id === previous.id);
   if (kind === "trading" && suffix) matches = matches.filter((account) => account.suffix === suffix);
   if (kind === "wallet") {
     const currency = question.replaceAll("美元", "USD").replaceAll("欧元", "EUR").replaceAll("港币", "HKD")
@@ -96,7 +97,7 @@ async function directBalance(question, previous, fetchBalances, enabled) {
   if (matches.length === 0) {
     return { text: "没有找到当前有权查看的余额记录。" };
   }
-  const references = matches.slice(0, 12).map(({ ref }) => ({ kind, ref }));
+  const references = [{ tool, parameters: {}, ids: matches.slice(0, 12).map(({ id }) => id) }];
   if (matches.length > 1) {
     const options = matches.slice(0, 12).map(({ suffix, currency }) => kind === "wallet"
       ? `查询我的 ${currency} 钱包余额` : `查询尾号 ${suffix} 的交易账户余额`);
@@ -114,7 +115,7 @@ async function directBalance(question, previous, fetchBalances, enabled) {
     text: "已查询当前余额。",
     card: { type: kind === "wallet" ? "wallet_balance" : "trading_balance", items: matches.map(visibleBalance) },
     references,
-    selected: { ...references[0], suffix: matches[0].suffix, currency: matches[0].currency },
+    selected: { kind, id: matches[0].id, suffix: matches[0].suffix, currency: matches[0].currency },
   };
 }
 
@@ -149,7 +150,7 @@ export function createTurnTools({ question, config, fetchTool, signal }) {
   const fetchBalances = async (kind) => {
     const data = await fetchTool(kind === "wallet" ? WALLET : TRADING, {}, signal);
     return data.map(({ id, account, currency, balance, dataTime }) => ({
-      ref: String(id), suffix: account ? String(account).slice(-4) : null, currency, balance, dataTime: dataTime ?? null,
+      id: String(id), suffix: account ? String(account).slice(-4) : null, currency, balance, dataTime: dataTime ?? null,
     }));
   };
 

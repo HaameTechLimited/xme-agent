@@ -4,12 +4,11 @@ import { addKnowledge, answerPrompt, guardPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 
-async function generate({ question, history, entries, modelRun, router, config, signal, onDelta, tools, knowledge, saveCheckpoint }) {
+async function generate({ question, entries, modelRun, router, config, signal, onDelta, tools, knowledge, saveCheckpoint }) {
   const pi = await openPiSession({
     modelRun,
     modelRuntime: await router.sessionRuntime(),
     entries,
-    history,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
     prepareReasoning: (context) => addKnowledge(context, knowledge),
@@ -84,8 +83,8 @@ export function createTurnService({ store, upstreams, router }) {
       let result;
       let checkpoint;
       try {
-        const history = (await store.history(subject, turn.conversationId)).filter(({ id }) => id !== turn.id);
-        const previous = history.findLast((old) => old.status === "completed" && old.result?.selected)?.result.selected;
+        const history = await store.history(subject, turn.conversationId);
+        const previous = history.findLast((item) => item.status === "completed" && item.result?.selected)?.result.selected;
         const question = turn.question;
         const modelRun = createModelRun({ turn, settings: config, signal, store, upstreams, router });
         const reference = previous ? { suffix: previous.suffix, currency: previous.currency } : null;
@@ -104,7 +103,7 @@ export function createTurnService({ store, upstreams, router }) {
               config.tenant.knowledgeEnabled ? upstreams.searchKnowledge(subject, question, signal) : [],
             ]);
             result = await generate({
-              question, history, modelRun, router, config, signal, entries, tools, knowledge,
+              question, modelRun, router, config, signal, entries, tools, knowledge,
               saveCheckpoint: (entries) => { checkpoint = entries; },
               onDelta(delta) {
                 if (signal.aborted) return;
@@ -125,7 +124,7 @@ export function createTurnService({ store, upstreams, router }) {
       if (!await store.finish(turn, status, { ...reply, configVersions }, sessionEntries)) {
         return { ...turn, status: "interrupted", result: { code: "request_interrupted" }, streamed: emitted.length > 0 };
       }
-      const streamed = emitted.length > 0 && !reply.references?.some(({ tool }) => tool);
+      const streamed = emitted.length > 0 && !reply.references?.length;
       return { ...turn, status, result: reply, streamed };
     },
 
