@@ -6,7 +6,7 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一 `SAAS_TENANT_ID`、租户数据库和 CRM Client 地址。用 [.env.example](.env.example) 配置进程环境。
 
-启动前，在本租户 MySQL 数据库中独立执行 [001-initial.sql](sql/001-initial.sql)。已有旧库先备份，暂停旧服务与补账任务，再执行 SQL。有旧版 `tenant_id` 列时，在执行 SQL 的同一 MySQL 会话中设置 `@xme_saas_tenant_id` 为该租户的 SaaS ID，脚本会先核验记录归属。数据库及 XME 表的默认值为 `utf8mb3` / `utf8mb3_general_ci`。
+启动前，在本租户的空 MySQL 数据库中执行 [001-initial.sql](sql/001-initial.sql)。脚本设置数据库默认字符集为 `utf8mb3`、排序规则为 `utf8mb3_general_ci`，并创建五张 XME 表。
 
 ```sh
 npm ci --ignore-scripts
@@ -21,8 +21,9 @@ Pi SDK 负责同会话续接和自动压缩。MySQL 保存 Pi 会话条目，升
 
 ## 验证
 
-使用独立的 `xme_agent_test` 数据库运行测试。测试对该库的 XME 表应用 DDL 并清空测试数据，模拟 CRM、SaaS 和 OpenRouter HTTP 上游，实际运行 Pi SDK 和 MySQL。
+先对独立的 `xme_agent_test` 数据库执行同一份 SQL，再运行测试。测试会清空该库的 XME 表，使用实际的 Pi SDK 和 MySQL，以及模拟的 CRM、SaaS 和 OpenRouter HTTP 上游。
 
 ```sh
+mysql --host=127.0.0.1 --user=test-user --password xme_agent_test < sql/001-initial.sql
 XME_TEST_DATABASE_URL='mysql://test-user:password@127.0.0.1:3306/xme_agent_test' npm test
 ```

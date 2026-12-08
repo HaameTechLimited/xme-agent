@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { createPool } from "mysql2/promise";
@@ -9,7 +8,6 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createHttpServer } from "../src/http.js";
 import { createOpenRouter, reconcileAttempts } from "../src/models.js";
 import { AgentStore } from "../src/store.js";
-import { legacyTenantTables } from "../src/schema.js";
 import { createTurnService } from "../src/turn.js";
 import { createUpstreams } from "../src/upstreams.js";
 
@@ -64,25 +62,9 @@ function events(text) {
   });
 }
 
-async function applySchema(db, expectedTenant = null) {
-  const sql = await readFile(new URL("../sql/001-initial.sql", import.meta.url), "utf8");
-  const [prelude, body] = sql.split("\nDELIMITER $$\n");
-  const [procedure, invocation] = body.split("$$\nDELIMITER ;\n");
-  await db.execute("SET @xme_saas_tenant_id = ?", [expectedTenant]);
-  await db.query(prelude);
-  await db.query(procedure);
-  await db.query(invocation);
-}
-
 async function fixture(t) {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test", "Requires a dedicated xme_agent_test database");
-  const pool = createPool({ uri: databaseUrl, multipleStatements: true, connectionLimit: 8 });
-  const connection = await pool.getConnection();
-  try {
-    await applySchema(connection);
-  } finally {
-    connection.release();
-  }
+  const pool = createPool({ uri: databaseUrl, connectionLimit: 8 });
   for (const table of ["xme_agent_pi_session", "xme_agent_model_attempt", "xme_agent_turn", "xme_agent_conversation", "xme_agent_rate"]) {
     await pool.query(`DELETE FROM ${table}`);
   }
@@ -570,58 +552,4 @@ integration("自动压缩只读取会话上下文，当轮知识只传给正式�
   assert(summaries.length > 0);
   assert(summaries.every(({ messages }) => !JSON.stringify(messages).includes("红松入口")));
   assert.match(JSON.stringify(state.models.at(-1).messages), /红松入口/);
-});
-
-integration("旧库升级先核验全部租户，再保留会话、幂等键及待补回执", async ({ chat, pool, runtime, state }) => {
-  const input = question("旧会话里的帮助页在哪里？🙂");
-  const first = await chat(input);
-  const result = first.events.at(-1);
-  assert.equal(result.event, "done");
-  const { requestId, conversationId } = result.data;
-
-  const db = await pool.getConnection();
-  try {
-    await db.query(`
-      ALTER DATABASE DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-      ALTER TABLE xme_agent_conversation DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
-        ADD tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
-        DROP INDEX idx_conversation_owner, ADD INDEX idx_conversation_owner (tenant_id, customer_id, updated_at);
-      ALTER TABLE xme_agent_turn DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
-        ADD tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
-        DROP INDEX uk_turn_idempotency, ADD UNIQUE KEY uk_turn_idempotency (tenant_id, customer_id, client_message_id);
-      ALTER TABLE xme_agent_rate DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
-        ADD tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
-        DROP PRIMARY KEY, ADD PRIMARY KEY (tenant_id, customer_id);
-      ALTER TABLE xme_agent_model_attempt DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
-        ADD tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a';
-      ALTER TABLE xme_agent_pi_session DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-    `);
-    await assert.rejects(runtime.store.ready(), /xme_agent_schema_requires_migration/);
-    await db.query("UPDATE xme_agent_model_attempt SET tenant_id = 'sandbox-b'");
-    await assert.rejects(applySchema(db, tenant), /xme_agent_tenant_mismatch: xme_agent_model_attempt/);
-    assert.equal((await legacyTenantTables(db)).length, 4);
-
-    await db.query("UPDATE xme_agent_model_attempt SET tenant_id = 'sandbox-a'");
-    const [attempts] = await db.execute("SELECT id FROM xme_agent_model_attempt WHERE request_id = ? AND stage = 'reasoning'", [requestId]);
-    const attemptId = attempts[0].id;
-    await db.execute("UPDATE xme_agent_model_attempt SET charged_at = NULL WHERE id = ?", [attemptId]);
-
-    await applySchema(db, tenant);
-    await applySchema(db, tenant);
-    assert.equal((await legacyTenantTables(db)).length, 0);
-    await assertSchemaDefaults(db);
-    await runtime.store.ready();
-
-    assert.equal((await chat(input)).events.at(-1).data.requestId, requestId);
-    const continued = await chat(question("这个帮助页怎么返回？", conversationId));
-    assert.equal(continued.events.at(-1).event, "done");
-    assert(JSON.stringify(state.models.at(-1).messages).includes(input.message));
-
-    await reconcileAttempts({ ...runtime, reportError: () => assert.fail("reconciliation failed") });
-    const [charged] = await db.execute("SELECT charged_at AS chargedAt FROM xme_agent_model_attempt WHERE id = ?", [attemptId]);
-    assert(charged[0].chargedAt);
-    assert.deepEqual([...new Set(state.saasPaths.map((path) => path.split("/")[4]))], [tenant]);
-  } finally {
-    db.release();
-  }
 });
