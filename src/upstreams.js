@@ -8,15 +8,15 @@ const toolNames = (value) => value === undefined || (Array.isArray(value) && val
 const policyText = (value) => text(value) && value.length <= 16000;
 const limit = (value) => Number.isSafeInteger(value) && value > 0 && value <= 1000000;
 
-function createApi(baseUrl, token, errorCode, saasTenantId) {
+function createApi(baseUrl, token, errorCode, saasTenantCode) {
   const base = new URL(baseUrl);
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error("Invalid adapter URL");
   }
-  return async (path, { method = "GET", subject, body, signal, idempotencyKey } = {}) => {
+  return async (path, { method = "GET", subject, body, signal, idempotencyKey, expectedStatus } = {}) => {
     const headers = { Accept: "application/json", Authorization: `Bearer ${token}` };
     if (subject) {
-      headers["X-Tenant-Id"] = saasTenantId;
+      headers["X-Tenant-Code"] = saasTenantCode;
       headers["X-Customer-Id"] = subject.customerId;
     }
     if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
@@ -31,7 +31,7 @@ function createApi(baseUrl, token, errorCode, saasTenantId) {
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       });
       if (response.status === 403 && subject) throw new RequestError(403, "crm_access_denied");
-      if (!response.ok) throw new RequestError(503, errorCode);
+      if (!response.ok || (expectedStatus && response.status !== expectedStatus)) throw new RequestError(503, errorCode);
       return response.status === 204 ? undefined : await response.json();
     } catch (error) {
       if (error instanceof RequestError) throw error;
@@ -42,9 +42,9 @@ function createApi(baseUrl, token, errorCode, saasTenantId) {
 }
 
 export function createUpstreams(config) {
-  const crm = createApi(config.crmUrl, config.crmToken, "crm_unavailable", config.saasTenantId);
+  const crm = createApi(config.crmUrl, config.crmToken, "crm_unavailable", config.saasTenantCode);
   const saas = createApi(config.saasUrl, config.saasToken, "saas_unavailable");
-  const tenantPath = `/internal/xme/tenants/${encodeURIComponent(config.saasTenantId)}`;
+  const tenantPath = `/internal/xme/tenants/${encodeURIComponent(config.saasTenantCode)}`;
 
   async function crmAccess(subject, signal) {
     const value = await crm("/internal/xme/access", { subject, signal });
@@ -72,9 +72,14 @@ export function createUpstreams(config) {
           || (local.knowledgeEnabled !== undefined && typeof local.knowledgeEnabled !== "boolean")) {
         throw new RequestError(503, "crm_unavailable");
       }
+      const reasoningTemperature = platform?.reasoningTemperature ?? 0.2;
+      const reasoningMaxTokens = platform?.reasoningMaxTokens ?? 800;
       if (platform?.enabled !== true || !modelId(platform.guardModel) || !Array.isArray(platform.reasoningModels)
           || platform.reasoningModels.length === 0 || platform.reasoningModels.length > 3
           || !platform.reasoningModels.every(modelId) || !policyText(platform.systemPrompt)
+          || (platform.tenantPrompt !== undefined && (!text(platform.tenantPrompt) || platform.tenantPrompt.length > 2000))
+          || !Number.isFinite(reasoningTemperature) || reasoningTemperature < 0 || reasoningTemperature > 2
+          || !Number.isInteger(reasoningMaxTokens) || reasoningMaxTokens < 1 || reasoningMaxTokens > 2048
           || !policyText(platform.guardRules) || !text(platform.version) || !toolNames(platform.toolNames)
           || !limit(platform.limits?.perMinute) || !limit(platform.limits?.perDay)) {
         throw new RequestError(503, "saas_unavailable");
@@ -82,12 +87,15 @@ export function createUpstreams(config) {
       return {
         guardModel: platform.guardModel,
         reasoningModels: [...new Set(platform.reasoningModels)],
+        reasoningTemperature,
+        reasoningMaxTokens,
         platform: {
           version: platform.version, systemPrompt: platform.systemPrompt, guardRules: platform.guardRules,
           toolNames: platform.toolNames,
         },
         tenant: {
-          version: local.version, systemPrompt: local.systemPrompt, guardRules: local.guardRules,
+          version: local.version, systemPrompt: local.systemPrompt.trim() ? local.systemPrompt : (platform.tenantPrompt ?? ""),
+          guardRules: local.guardRules,
           toolNames: local.toolNames, knowledgeEnabled: local.knowledgeEnabled === true,
         },
         limits: platform.limits,
@@ -122,6 +130,10 @@ export function createUpstreams(config) {
         throw new RequestError(409, "credit_exhausted");
       }
       return value.periodId;
+    },
+
+    usage(event) {
+      return saas(tenantPath + "/usage/agent", { method: "POST", body: event, expectedStatus: 204 });
     },
 
     async charge(attempt) {

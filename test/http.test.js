@@ -9,6 +9,7 @@ import { RequestError } from "../src/errors.js";
 import { createHttpServer } from "../src/http.js";
 import { createOpenRouter, reconcileAttempts } from "../src/models.js";
 import { AgentStore } from "../src/store.js";
+import { reportUsage } from "../src/usage.js";
 import { createTurnService } from "../src/turn.js";
 import { createUpstreams } from "../src/upstreams.js";
 
@@ -48,7 +49,7 @@ function json(response, body, status = 200) {
   response.end(JSON.stringify(body));
 }
 
-function stream(response, id, model, delta, { tools = false, cost = 0.001, truncated = false } = {}) {
+function stream(response, id, model, delta, { tools = false, cost = 0.001, truncated = false, inputTokens = 10, outputTokens = 5 } = {}) {
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const push = (choices, usage) => response.write(`data: ${JSON.stringify({
     id, model, object: "chat.completion.chunk", choices, usage,
@@ -56,7 +57,7 @@ function stream(response, id, model, delta, { tools = false, cost = 0.001, trunc
   push([{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }]);
   if (truncated) return response.end("data: broken-json\n\n");
   push([{ index: 0, delta: {}, finish_reason: tools ? "tool_calls" : "stop" }]);
-  push([], { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost, is_byok: false });
+  push([], { prompt_tokens: inputTokens, completion_tokens: outputTokens, total_tokens: inputTokens + outputTokens, cost, is_byok: false });
   response.end("data: [DONE]\n\n");
 }
 
@@ -83,15 +84,20 @@ async function fixture(t) {
   const state = {
     models: [], lookups: [], clientToolCalls: [], charges: new Map(), chargeCalls: [], available: 10, removeAfterFirstLookup: false,
     routerFailure: null, guardVerdict: "ALLOW", rejectChargeStage: null, waitOnGuard: null,
-    tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], saasPaths: [],
+    tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], saasPaths: [], usageEvents: [],
   };
   const upstream = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, "http://localhost");
       if (url.pathname.startsWith("/internal/xme/tenants/")) state.saasPaths.push(url.pathname);
+      if (url.pathname.endsWith("/usage/agent")) {
+        state.usageEvents.push(await requestJson(request));
+        response.writeHead(204).end();
+        return;
+      }
       if (url.pathname.endsWith("/runtime")) {
-        const tenantId = decodeURIComponent(url.pathname.split("/")[4]);
-        return json(response, state.platformSettings[tenantId] ?? state.settings ?? settings);
+        const tenantCode = decodeURIComponent(url.pathname.split("/")[4]);
+        return json(response, state.platformSettings[tenantCode] ?? state.settings ?? settings);
       }
       if (url.pathname.endsWith("/credit")) return json(response, { available: String(state.available), periodId: "p0" });
       if (url.pathname.endsWith("/charges")) {
@@ -106,15 +112,15 @@ async function fixture(t) {
         return json(response, { accepted: true });
       }
       if (url.pathname === "/internal/xme/access") {
-        return json(response, state.tenantSettings[request.headers["x-tenant-id"]] ?? crmSettings);
+        return json(response, state.tenantSettings[request.headers["x-tenant-code"]] ?? crmSettings);
       }
       if (url.pathname === "/internal/xme/knowledge/search") {
         const body = await requestJson(request);
-        const tenantId = request.headers["x-tenant-id"];
+        const tenantCode = request.headers["x-tenant-code"];
         const customerId = request.headers["x-customer-id"];
-        state.searches.push({ tenantId, customerId, ...body });
+        state.searches.push({ tenantCode, customerId, ...body });
         if (state.knowledgeUnavailable) return json(response, {}, 503);
-        return json(response, state.knowledge[tenantId] ?? []);
+        return json(response, state.knowledge[tenantCode] ?? []);
       }
       if (url.pathname.startsWith("/internal/mcp/tools/")) {
         const tool = url.pathname.split("/").at(-1);
@@ -171,7 +177,7 @@ async function fixture(t) {
           }
           return stream(response, generation, body.model, { tool_calls: toolCalls }, { tools: true });
         }
-        return stream(response, generation, body.model, { content: state.answerText ?? "这是只读查询说明。" });
+        return stream(response, generation, body.model, { content: state.answerText ?? "这是只读查询说明。" }, state.answerUsage);
       }
       return json(response, {}, 404);
     } catch {
@@ -182,7 +188,7 @@ async function fixture(t) {
   const store = new AgentStore(pool);
   const router = createOpenRouter(baseUrl + "/api/v1", "test-key");
   const upstreams = createUpstreams({
-    saasTenantId: tenant, crmUrl: baseUrl, crmToken: await store.clientToken(), saasUrl: baseUrl, saasToken: "saas-token",
+    saasTenantCode: tenant, crmUrl: baseUrl, crmToken: await store.clientToken(), saasUrl: baseUrl, saasToken: "saas-token",
   });
   const runtime = { store, router, upstreams };
   const newServer = async () => createHttpServer({
@@ -573,7 +579,7 @@ integration("每轮使用平台和租户配置快照，下一轮读取新版且�
   assert.match(promptMessages(state, "test/reasoning")[1], /租户甲新口径/);
   assert.doesNotMatch(promptMessages(state, "test/reasoning")[1], /租户甲旧口径/);
 
-  assert.equal((await chat(question("给出我的帮助入口"), { "X-Tenant-Id": "sandbox-b" })).events.at(-1).event, "done");
+  assert.equal((await chat(question("给出我的帮助入口"), { "X-Tenant-Code": "sandbox-b" })).events.at(-1).event, "done");
   assert.match(promptMessages(state, "test/reasoning")[2], /租户甲新口径/);
   assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /租户乙口径/);
   assert.deepEqual([...new Set(state.saasPaths.map((path) => path.split("/")[4]))], [tenant]);
@@ -588,7 +594,7 @@ integration("租户知识只提供给当轮推理，快照以占位记录该轮"
   state.answerText = "甲租户使用蓝鲸入口。";
   const first = await chat(question("如何打开帮助页？"));
   assert.equal(first.events.at(-1).event, "done");
-  assert.deepEqual(state.searches, [{ tenantId: tenant, customerId: customer, query: "如何打开帮助页？", limit: 5 }]);
+  assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer, query: "如何打开帮助页？", limit: 5 }]);
   assert.match(promptMessages(state, "test/reasoning")[0], /甲租户内部渠道 蓝鲸入口/);
   assert.doesNotMatch(promptMessages(state, "test/guard")[0], /蓝鲸入口/);
   const [snapshot] = await pool.query("SELECT entries FROM xme_agent_pi_session");
@@ -607,9 +613,9 @@ integration("租户知识只提供给当轮推理，快照以占位记录该轮"
 
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.knowledge["sandbox-b"] = [{ ref: "kb-b-1", title: "乙帮助页", excerpt: "乙租户使用银鲤入口" }];
-  const spoofed = await chat(question("如何打开帮助页？"), { "X-Tenant-Id": "sandbox-b", "X-Customer-Id": "other-customer" });
+  const spoofed = await chat(question("如何打开帮助页？"), { "X-Tenant-Code": "sandbox-b", "X-Customer-Id": "other-customer" });
   assert.equal(spoofed.events.at(-1).event, "done");
-  assert.deepEqual(state.searches[1], { tenantId: tenant, customerId: "other-customer", query: "如何打开帮助页？", limit: 5 });
+  assert.deepEqual(state.searches[1], { tenantCode: tenant, customerId: "other-customer", query: "如何打开帮助页？", limit: 5 });
   assert.match(promptMessages(state, "test/reasoning")[2], /蓝鲸入口/);
   assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /银鲤入口/);
 });
@@ -699,4 +705,39 @@ integration("知识轮保存安全压缩摘要，下一轮复用摘要", async (
   assert.equal((await chat(question("继续上次的说明", conversationId))).events.at(-1).event, "done");
   assert.equal(state.models.filter(isSummaryRequest).length, summaries.length);
   assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /红松入口|接着解释入口/);
+});
+
+
+integration("已发出的模型调用从租户库同步用量及延迟，重复上报不产生新事件", async ({ state, runtime, chat }) => {
+  const result = await chat(question("你好"));
+  assert.equal(result.status, 200);
+  const { store, upstreams } = runtime;
+  const count = await reportUsage(store, upstreams);
+  assert.ok(count > 0);
+  assert.equal(count, state.models.length);
+  assert.equal(state.usageEvents.length, count);
+  for (const e of state.usageEvents) {
+    assert.equal(e.outcome, "success");
+    assert.ok(Number.isSafeInteger(e.occurredAt));
+    assert.ok(Number.isSafeInteger(e.latencyMs));
+    assert.ok(e.latencyMs >= 0);
+    assert.ok(e.inputTokens > 0);
+  }
+  assert.equal(await reportUsage(store, upstreams), 0);
+});
+
+
+integration("上游 503 未给用量时保留未知，真实回执中的零仍是零", async ({ state, runtime, chat }) => {
+  state.routerFailure = "503";
+  state.answerUsage = {inputTokens: 0, outputTokens: 0};
+  const result = await chat(question("你好"));
+  assert.equal(result.status, 200);
+  await reportUsage(runtime.store, runtime.upstreams);
+  const failed = state.usageEvents.find(e => e.outcome === "failed");
+  assert.ok(failed);
+  assert.equal(failed.inputTokens, null);
+  assert.equal(failed.outputTokens, null);
+  const fallback = state.usageEvents.find(e => e.dimension === "test/fallback");
+  assert.equal(fallback.inputTokens, 0);
+  assert.equal(fallback.outputTokens, 0);
 });

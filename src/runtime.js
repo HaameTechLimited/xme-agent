@@ -9,9 +9,9 @@ function required(environment, name) {
 }
 
 function deploymentBinding(environment = process.env) {
-  const saasTenantId = required(environment, "SAAS_TENANT_ID");
-  if (!/^[A-Za-z0-9._:-]{1,64}$/.test(saasTenantId)) throw new Error("Invalid SAAS_TENANT_ID");
-  return { saasTenantId, databaseUrl: required(environment, "DATABASE_URL") };
+  const saasTenantCode = required(environment, "SAAS_TENANT_CODE");
+  if (!/^[A-Za-z0-9._:-]{1,64}$/.test(saasTenantCode)) throw new Error("Invalid SAAS_TENANT_CODE");
+  return { saasTenantCode, databaseUrl: required(environment, "DATABASE_URL") };
 }
 
 export async function createRuntime(environment = process.env) {

@@ -4,9 +4,9 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 ## 运行
 
-需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一 `SAAS_TENANT_ID`、租户数据库和 CRM Client 地址。用 [.env.example](.env.example) 配置进程环境。
+需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一 `SAAS_TENANT_CODE`、租户数据库和 CRM Client 地址。用 [.env.example](.env.example) 配置进程环境。
 
-启动前，在已初始化的 CRM 租户库中执行 [001-initial.sql](sql/001-initial.sql)。脚本创建五张 XME 表，并在 `sys_config` 预留两个服务凭据。每个键填写独立的随机密钥，至少 32 位可见 ASCII。
+启动前，在已初始化的 CRM 租户库中依次执行 [001-initial.sql](sql/001-initial.sql) 和 [002-usage-reporting.sql](sql/002-usage-reporting.sql)。第二份脚本把存量模型调用纳入用量上报。第一份脚本创建五张 XME 表，并在 `sys_config` 预留两个服务凭据。每个键填写独立的随机密钥，至少 32 位可见 ASCII。
 
 - `sys.internal.xme.gateway.service-token` 用于 CRM 登录网关调用 XME。
 - `sys.internal.xme.client.service-token` 用于 XME 调用 CRM Client。
@@ -22,7 +22,7 @@ node --env-file=.env src/main.js
 
 Pi SDK 负责同会话续接和自动压缩。MySQL 保存裁剪后的会话快照，保留摘要和近期消息。知识和私有工具轮次在快照中保留占位。压缩、守卫和推理均逐次检查余额并计量。同轮工具续跑沿用已成功的模型。Pi 默认注册 CRM Client 的八项工具。余额直查复用钱包或交易账户查询，由 XME 直接展示卡片。
 
-`SAAS_TENANT_ID` 填 SaaS 为该租户分配的 ID，用于查询运行配置、查询 Credit 和扣账，并作为 CRM 请求的租户头。`DATABASE_URL` 按 `mysql://用户名:密码@主机:端口/CRM租户库名` 填写。账号或密码中的 URL 保留字符需要编码。XME 自身使用 MySQL 保存会话、限频和用量记录。
+`SAAS_TENANT_CODE` 填 SaaS 租户编码（字符串，保留前导零），用于查询运行配置、查询 Credit 和扣账，并作为 CRM 请求的租户头。`DATABASE_URL` 按 `mysql://用户名:密码@主机:端口/CRM租户库名` 填写。账号或密码中的 URL 保留字符需要编码。XME 自身使用 MySQL 保存会话、限频和用量记录。
 
 统一交付目录 `docs/CRM-XBroker/xme-agent/v0.1.0/` 记录网关 API、CRM 和 SaaS 适配器契约、发版步骤及联验状态。
 
@@ -32,5 +32,6 @@ Pi SDK 负责同会话续接和自动压缩。MySQL 保存裁剪后的会话快�
 
 ```sh
 mysql --host=127.0.0.1 --user=test-user --password xme_agent_test < sql/001-initial.sql
+mysql --host=127.0.0.1 --user=test-user --password xme_agent_test < sql/002-usage-reporting.sql
 XME_TEST_DATABASE_URL='mysql://test-user:password@127.0.0.1:3306/xme_agent_test' npm test
 ```

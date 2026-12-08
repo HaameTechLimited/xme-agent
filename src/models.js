@@ -32,11 +32,12 @@ export function createOpenRouter(baseUrl, apiKey) {
       };
     },
 
-    send(model, context, { signal, maxTokens, temperature, captureGeneration }) {
+    send(model, context, { signal, maxTokens, temperature, captureGeneration, captureUsage }) {
       return streamSimple(model, context, {
         apiKey, signal, maxTokens, temperature, maxRetries: 0, cacheRetention: "none",
         onPayload: (payload) => ({ ...payload, provider: { ...payload.provider, allow_fallbacks: false } }),
         onProviderStreamEvent: async (chunk) => {
+          if (chunk?.usage) captureUsage(chunk.usage);
           if (typeof chunk?.id === "string") await captureGeneration(chunk.id);
         },
       });
@@ -90,6 +91,8 @@ export function createModelRun({ turn, settings, signal, store, upstreams, route
     const info = { id: randomUUID(), requestId: turn.id, periodId, stage, modelId: model.id };
     await store.newAttempt(info);
     let generationId = null;
+    let inputTokens = null;
+    let outputTokens = null;
     async function captureGeneration(id) {
       if (generationId || !id || id.length > 200) return;
       await store.recordGeneration(info.id, id);
@@ -99,12 +102,17 @@ export function createModelRun({ turn, settings, signal, store, upstreams, route
     const providerSignal = AbortSignal.any([callSignal, timeout]);
     let message;
     let requestError;
+    const startedAt = performance.now();
     try {
       const upstream = router.send(model, context, {
         signal: providerSignal,
-        maxTokens: stage === "compaction" ? maxTokens ?? model.maxTokens : stage === "guard" ? 16 : 800,
-        temperature: stage === "guard" ? 0 : 0.2,
+        maxTokens: stage === "compaction" ? maxTokens ?? model.maxTokens : stage === "guard" ? 16 : settings.reasoningMaxTokens,
+        temperature: stage === "reasoning" ? settings.reasoningTemperature : stage === "guard" ? 0 : 0.2,
         captureGeneration,
+        captureUsage(usage) {
+          if (Number.isSafeInteger(usage.prompt_tokens) && usage.prompt_tokens >= 0) inputTokens = usage.prompt_tokens;
+          if (Number.isSafeInteger(usage.completion_tokens) && usage.completion_tokens >= 0) outputTokens = usage.completion_tokens;
+        },
       });
       for await (const event of upstream) {
         await captureGeneration(event.partial?.responseId ?? event.message?.responseId ?? event.error?.responseId);
@@ -115,12 +123,15 @@ export function createModelRun({ turn, settings, signal, store, upstreams, route
       if (error instanceof RequestError) requestError = error;
       message = failedMessage(model, error?.code, providerSignal);
     }
+    const latencyMs = Math.round(performance.now() - startedAt);
     await captureGeneration(message.responseId);
     const { usage } = message;
+    const usable = stage === "guard" ? ["ALLOW", "BLOCK"].includes(textOf(message).trim())
+      : Boolean(textOf(message).trim() || message.content.some(({ type }) => type === "toolCall"));
     const receipt = {
-      outcome: message.stopReason === "error" ? "failed" : message.stopReason === "aborted" ? "aborted" : "completed",
-      inputTokens: usage?.input == null ? null : usage.input + usage.cacheRead + usage.cacheWrite,
-      outputTokens: usage?.output ?? null,
+      latencyMs,
+      outcome: message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" || !usable ? "failed" : "completed",
+      inputTokens, outputTokens,
       amountUsd: usage?.cost.totalFromProvider === true && validCost(usage.cost.total) ? decimalCost(usage.cost.total) : null,
     };
     try {

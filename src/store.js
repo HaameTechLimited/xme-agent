@@ -205,14 +205,31 @@ export class AgentStore {
       [generationId, id]);
   }
 
-  recordReceipt(id, { outcome, inputTokens, outputTokens, amountUsd }) {
+  recordReceipt(id, { outcome, inputTokens, outputTokens, amountUsd, latencyMs }) {
     return rows(this.pool, `
       UPDATE xme_agent_model_attempt
       SET outcome = IF(outcome = 'in_progress', ?, outcome),
           input_tokens = COALESCE(?, input_tokens), output_tokens = COALESCE(?, output_tokens),
-          amount_usd = COALESCE(amount_usd, ?)
+          amount_usd = COALESCE(amount_usd, ?), latency_ms = COALESCE(latency_ms, ?),
+          usage_dirty = 1, usage_revision = usage_revision + 1
       WHERE attempt_id = ?
-    `, [outcome, inputTokens, outputTokens, amountUsd, id]);
+    `, [outcome, inputTokens, outputTokens, amountUsd, latencyMs ?? null, id]);
+  }
+
+  usageEvents() {
+    return rows(this.pool, `
+      SELECT attempt_id AS eventId, model_id AS dimension, usage_revision AS revision,
+             TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',created_at) DIV 1000 AS occurredAt,
+             CASE outcome WHEN 'completed' THEN 'success' WHEN 'failed' THEN 'failed'
+                  WHEN 'aborted' THEN 'failed' ELSE 'pending' END AS outcome,
+             input_tokens AS inputTokens, output_tokens AS outputTokens, latency_ms AS latencyMs
+      FROM xme_agent_model_attempt WHERE usage_dirty = 1 ORDER BY id LIMIT 100
+    `);
+  }
+
+  usageReported(id, revision) {
+    return rows(this.pool, "UPDATE xme_agent_model_attempt SET usage_dirty = 0 WHERE attempt_id = ? AND usage_revision = ?",
+      [id, revision]);
   }
 
   pendingAttempts() {

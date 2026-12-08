@@ -1,6 +1,7 @@
 import { RequestError } from "./errors.js";
 import { createHttpServer } from "./http.js";
 import { createRuntime } from "./runtime.js";
+import { startUsageReporting } from "./usage.js";
 import { createTurnService } from "./turn.js";
 
 let runtime;
@@ -21,8 +22,11 @@ if (!process.exitCode) {
   const server = createHttpServer({ store, turns: createTurnService(runtime), gatewayToken });
   server.listen(config.port, config.host, () => console.info("xme_agent_listening", config.port));
 
+  const stopUsage = startUsageReporting(store, runtime.upstreams);
+
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.once(signal, () => {
+      stopUsage();
       server.close(() => void pool.end());
       setTimeout(() => server.closeAllConnections(), 90000).unref();
     });

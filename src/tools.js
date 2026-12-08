@@ -34,7 +34,8 @@ const clientTools = [
     { ...page, ...dates, type: choice("wallet", "trading"), walletId: string, accountId: string }, ["type"]],
   ["get_messages_and_announcements", "只读查询本人的站内信和可见公告。",
     { ...page, type: choice("messages", "announcements"), isRead: { ...integer, enum: [0, 1] }, language: string }],
-  ["get_user_profile", "查询本人脱敏资料及登录活动。", page],
+  ["get_user_profile", "查询本人脱敏资料或最近一次成功登录。KYC 和历史登录请前往 Haame 个人中心。",
+    { type: { ...string, enum: ["profile", "login_activity"] } }, ["type"]],
 ].map(([name, description, properties = {}, required = []]) => ({
   name, label: name, description, parameters: { type: "object", properties, required, additionalProperties: false },
 }));
