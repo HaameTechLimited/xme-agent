@@ -12,7 +12,7 @@ node --env-file=.env src/migrate.js
 node --env-file=.env src/main.js
 ```
 
-迁移命令使用唯一的 [001-initial.sql](sql/001-initial.sql)。空库可直接初始化，已有旧库应先备份并停止旧版本服务和补账任务，迁移会先核验已有记录的租户归属。部署中可用同一镜像执行 `npm run migrate`，迁移只需 `DATABASE_URL` 与 `SAAS_TENANT_ID`。
+迁移命令使用唯一的 [001-initial.sql](sql/001-initial.sql)，以 `utf8mb3` 和 `utf8mb3_general_ci` 作为数据库及 XME 表的默认设置。空库可直接初始化，已有旧库应先备份并停止旧版本服务和补账任务，迁移会先核验已有记录的租户归属。部署中可用同一镜像执行 `npm run migrate`，迁移只需 `DATABASE_URL` 与 `SAAS_TENANT_ID`。
 
 默认监听 `127.0.0.1:8092`。容器可用 `docker build -t xme-agent .` 构建。对话使用 SSE，入口网关需关闭缓冲并允许服务最长 85 秒的单轮处理时间。网关经内网访问服务并负责校验登录、注入客户身份。已完成但尚未扣减的成本，以及带 generation ID 的迟到回执，可用相同环境定期执行 `npm run reconcile`。节点进程收到终止信号后停止接受新连接并等待对话结束。
 

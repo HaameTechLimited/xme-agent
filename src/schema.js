@@ -48,6 +48,13 @@ export async function migrateSchema(db, saasTenantId) {
       await db.query(`ALTER TABLE ${table} ${singleTenantChanges[table]}`);
     }
     await db.query(schema);
+    const [tables] = await db.query(`
+      SELECT TABLE_NAME AS name FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?) AND TABLE_COLLATION <> 'utf8mb3_general_ci'
+    `, [[...Object.keys(singleTenantChanges), "xme_agent_pi_session"]]);
+    for (const { name } of tables) {
+      await db.query(`ALTER TABLE ${name} DEFAULT CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci`);
+    }
   } finally {
     await db.execute("SELECT RELEASE_LOCK(?)", [lockName]);
   }

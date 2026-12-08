@@ -192,6 +192,32 @@ const question = (message, conversationId) => ({ clientMessageId: randomUUID(), 
 const modelNames = (state) => state.models.map(({ model }) => model);
 const integration = (name, run) => test(name, async (t) => run(await fixture(t)));
 
+async function assertSchemaDefaults(db) {
+  const [[schema]] = await db.query(`
+    SELECT DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation
+    FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = DATABASE()
+  `);
+  assert.deepEqual(schema, { charset: "utf8mb3", collation: "utf8mb3_general_ci" });
+  const [tables] = await db.query(`
+    SELECT TABLE_COLLATION AS collation FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+  `);
+  assert.equal(tables.length, 5);
+  assert(tables.every(({ collation }) => collation === "utf8mb3_general_ci"));
+}
+
+integration("默认字符集符合租户库约定，带表情的会话文本可往返读取", async ({ chat, get, pool }) => {
+  await assertSchemaDefaults(pool);
+  const message = "怎样打开帮助中心？🙂";
+  const { events: frames } = await chat(question(message));
+  assert.equal(frames.at(-1).event, "done");
+  const { conversationId } = frames.at(-1).data;
+  const conversations = await (await get("/internal/agent/conversations")).json();
+  assert.equal(conversations.find(({ id }) => id === conversationId).title, message);
+  const history = await (await get(`/internal/agent/conversations/${conversationId}/messages`)).json();
+  assert.equal(history[0].text, message);
+});
+
+
 integration("简单余额直接交付卡片，只结算守卫，重送和追问使用同一会话", async ({ chat, get, state }) => {
   const input = question("我尾号 2048 的交易账户现在有多少余额？");
   const first = await chat(input);
@@ -532,7 +558,7 @@ integration("自动压缩只读取会话上下文，当轮知识只传给正式�
 });
 
 integration("旧库升级先核验全部租户，再保留会话、幂等键及待补回执", async ({ chat, pool, runtime, state }) => {
-  const input = question("旧会话里的帮助页在哪里？");
+  const input = question("旧会话里的帮助页在哪里？🙂");
   const first = await chat(input);
   const result = first.events.at(-1);
   assert.equal(result.event, "done");
@@ -541,13 +567,19 @@ integration("旧库升级先核验全部租户，再保留会话、幂等键及�
   const db = await pool.getConnection();
   try {
     await db.query(`
-      ALTER TABLE xme_agent_conversation ADD tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
+      ALTER DATABASE DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+      ALTER TABLE xme_agent_conversation DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
+        ADD tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
         DROP INDEX idx_conversation_owner, ADD INDEX idx_conversation_owner (tenant_id, customer_id, updated_at);
-      ALTER TABLE xme_agent_turn ADD tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
+      ALTER TABLE xme_agent_turn DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
+        ADD tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
         DROP INDEX uk_turn_idempotency, ADD UNIQUE KEY uk_turn_idempotency (tenant_id, customer_id, client_message_id);
-      ALTER TABLE xme_agent_rate ADD tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
+      ALTER TABLE xme_agent_rate DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
+        ADD tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
         DROP PRIMARY KEY, ADD PRIMARY KEY (tenant_id, customer_id);
-      ALTER TABLE xme_agent_model_attempt ADD tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a';
+      ALTER TABLE xme_agent_model_attempt DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
+        ADD tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a';
+      ALTER TABLE xme_agent_pi_session DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
     `);
     await assert.rejects(runtime.store.ready(), /xme_agent_schema_requires_migration/);
     await db.query("UPDATE xme_agent_model_attempt SET tenant_id = 'sandbox-b'");
@@ -562,6 +594,7 @@ integration("旧库升级先核验全部租户，再保留会话、幂等键及�
     await migrateSchema(db, tenant);
     await migrateSchema(db, tenant);
     assert.equal((await legacyTenantTables(db)).length, 0);
+    await assertSchemaDefaults(db);
     await runtime.store.ready();
 
     assert.equal((await chat(input)).events.at(-1).data.requestId, requestId);
