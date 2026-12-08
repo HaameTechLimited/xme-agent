@@ -12,12 +12,11 @@ function authenticate(request, token) {
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
     throw new RequestError(401, "unauthorized");
   }
-  const tenantId = request.headers["x-tenant-id"];
   const customerId = request.headers["x-customer-id"];
-  if (!idPattern.test(tenantId ?? "") || !idPattern.test(customerId ?? "")) {
+  if (!idPattern.test(customerId ?? "")) {
     throw new RequestError(400, "invalid_identity");
   }
-  return { tenantId, customerId };
+  return { customerId };
 }
 
 async function readChat(request) {

@@ -67,7 +67,7 @@ export function createTurnService({ store, upstreams, router }) {
         return { replay: previous };
       }
       const config = await upstreams.settings(subject, signal);
-      await upstreams.credit(subject, signal);
+      await upstreams.credit(signal);
       signal.throwIfAborted();
       const turn = await store.begin(subject, input, config.limits);
       if (turn.status !== "running") {
@@ -85,7 +85,7 @@ export function createTurnService({ store, upstreams, router }) {
         const history = (await store.history(subject, turn.conversationId)).filter(({ id }) => id !== turn.id);
         const previous = history.findLast((old) => old.status === "completed" && old.result?.selected)?.result.selected;
         const question = turn.question;
-        const modelRun = createModelRun({ subject, turn, settings: config, signal, store, upstreams, router });
+        const modelRun = createModelRun({ turn, settings: config, signal, store, upstreams, router });
         const reference = previous ? { suffix: previous.suffix, currency: previous.currency } : null;
         const allowed = await modelRun.guard(question, reference, guardPrompt(config));
         signal.throwIfAborted();

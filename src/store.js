@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { RequestError } from "./errors.js";
+import { legacyTenantTables } from "./schema.js";
 
-const owner = ({ tenantId, customerId }) => [tenantId, customerId];
 const turnFields = "id, conversation_id AS conversationId, question, status, result";
 
 async function rows(db, sql, params = []) {
@@ -33,6 +33,7 @@ export class AgentStore {
     await rows(this.pool, "SELECT id FROM xme_agent_conversation LIMIT 0");
     await rows(this.pool, "SELECT id FROM xme_agent_model_attempt LIMIT 0");
     await rows(this.pool, "SELECT conversation_id FROM xme_agent_pi_session LIMIT 0");
+    if ((await legacyTenantTables(this.pool)).length > 0) throw new Error("xme_agent_schema_requires_migration");
   }
 
   async recoverExpired(db, id, requestId) {
@@ -47,8 +48,8 @@ export class AgentStore {
 
   async existing(subject, input) {
     const [turn] = await rows(this.pool, `
-      SELECT ${turnFields} FROM xme_agent_turn WHERE tenant_id = ? AND customer_id = ? AND client_message_id = ?
-    `, [...owner(subject), input.clientMessageId]);
+      SELECT ${turnFields} FROM xme_agent_turn WHERE customer_id = ? AND client_message_id = ?
+    `, [subject.customerId, input.clientMessageId]);
     if (!turn) return null;
     if (turn.question !== input.message || (input.conversationId && turn.conversationId !== input.conversationId)) {
       throw new RequestError(409, "request_conflict");
@@ -77,8 +78,8 @@ export class AgentStore {
         if (input.conversationId) {
           const [conversation] = await rows(db, `
             SELECT active_request_id AS active, active_until <= UTC_TIMESTAMP(6) AS expired
-            FROM xme_agent_conversation WHERE id = ? AND tenant_id = ? AND customer_id = ? FOR UPDATE
-          `, [conversationId, ...owner(subject)]);
+            FROM xme_agent_conversation WHERE id = ? AND customer_id = ? FOR UPDATE
+          `, [conversationId, subject.customerId]);
           if (!conversation) throw new RequestError(404, "conversation_not_found");
           if (conversation.active) {
             if (!conversation.expired) throw new RequestError(409, "conversation_busy");
@@ -86,15 +87,15 @@ export class AgentStore {
           }
         } else {
           await rows(db, `
-            INSERT INTO xme_agent_conversation(id, tenant_id, customer_id, title, updated_at)
-            VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))
-          `, [conversationId, ...owner(subject), [...input.message].slice(0, 60).join("")]);
+            INSERT INTO xme_agent_conversation(id, customer_id, title, updated_at)
+            VALUES (?, ?, ?, UTC_TIMESTAMP(6))
+          `, [conversationId, subject.customerId, [...input.message].slice(0, 60).join("")]);
         }
         await this.checkRate(db, subject, limits);
         await rows(db, `
-          INSERT INTO xme_agent_turn(id, conversation_id, tenant_id, customer_id, client_message_id, question, status, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, 'running', UTC_TIMESTAMP(6))
-        `, [id, conversationId, ...owner(subject), input.clientMessageId, input.message]);
+          INSERT INTO xme_agent_turn(id, conversation_id, customer_id, client_message_id, question, status, created_at)
+          VALUES (?, ?, ?, ?, ?, 'running', UTC_TIMESTAMP(6))
+        `, [id, conversationId, subject.customerId, input.clientMessageId, input.message]);
         await rows(db, `
           UPDATE xme_agent_conversation SET active_request_id = ?,
           active_until = TIMESTAMPADD(SECOND, 120, UTC_TIMESTAMP(6)), updated_at = UTC_TIMESTAMP(6) WHERE id = ?
@@ -111,14 +112,15 @@ export class AgentStore {
 
   async checkRate(db, subject, { perMinute, perDay }) {
     await rows(db, `
-      INSERT INTO xme_agent_rate VALUES (?, ?, 0, 0, 0, 0)
-      ON DUPLICATE KEY UPDATE tenant_id = tenant_id
-    `, owner(subject));
+      INSERT INTO xme_agent_rate(customer_id, minute_bucket, minute_count, day_bucket, day_count)
+      VALUES (?, 0, 0, 0, 0)
+      ON DUPLICATE KEY UPDATE customer_id = customer_id
+    `, [subject.customerId]);
     const [rate] = await rows(db, `
       SELECT minute_bucket, minute_count, day_bucket, day_count,
              FLOOR(UNIX_TIMESTAMP() / 60) AS minute_now, FLOOR(UNIX_TIMESTAMP() / 86400) AS day_now
-      FROM xme_agent_rate WHERE tenant_id = ? AND customer_id = ? FOR UPDATE
-    `, owner(subject));
+      FROM xme_agent_rate WHERE customer_id = ? FOR UPDATE
+    `, [subject.customerId]);
     const minute = Number(rate.minute_now);
     const day = Number(rate.day_now);
     const minuteCount = Number(rate.minute_bucket) === minute ? rate.minute_count : 0;
@@ -126,8 +128,8 @@ export class AgentStore {
     if (minuteCount >= perMinute || dayCount >= perDay) throw new RequestError(429, "agent_rate_limited");
     await rows(db, `
       UPDATE xme_agent_rate SET minute_bucket = ?, minute_count = ?, day_bucket = ?, day_count = ?
-      WHERE tenant_id = ? AND customer_id = ?
-    `, [minute, minuteCount + 1, day, dayCount + 1, ...owner(subject)]);
+      WHERE customer_id = ?
+    `, [minute, minuteCount + 1, day, dayCount + 1, subject.customerId]);
   }
 
   async piSession(conversationId) {
@@ -159,15 +161,15 @@ export class AgentStore {
 
   list(subject) {
     return rows(this.pool, `
-      SELECT id, title FROM xme_agent_conversation WHERE tenant_id = ? AND customer_id = ?
+      SELECT id, title FROM xme_agent_conversation WHERE customer_id = ?
       ORDER BY updated_at DESC, id DESC LIMIT 100
-    `, owner(subject));
+    `, [subject.customerId]);
   }
 
   async history(subject, conversationId) {
     const [conversation] = await rows(this.pool, `
-      SELECT id FROM xme_agent_conversation WHERE id = ? AND tenant_id = ? AND customer_id = ?
-    `, [conversationId, ...owner(subject)]);
+      SELECT id FROM xme_agent_conversation WHERE id = ? AND customer_id = ?
+    `, [conversationId, subject.customerId]);
     if (!conversation) throw new RequestError(404, "conversation_not_found");
     const history = await rows(this.pool, `
       SELECT ${turnFields} FROM xme_agent_turn WHERE conversation_id = ?
@@ -176,11 +178,11 @@ export class AgentStore {
     return history.reverse();
   }
 
-  newAttempt({ id, requestId, tenantId, periodId, stage, modelId }) {
+  newAttempt({ id, requestId, periodId, stage, modelId }) {
     return rows(this.pool, `
-      INSERT INTO xme_agent_model_attempt(id, request_id, tenant_id, period_id, stage, model_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6))
-    `, [id, requestId, tenantId, periodId, stage, modelId]);
+      INSERT INTO xme_agent_model_attempt(id, request_id, period_id, stage, model_id, created_at)
+      VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(6))
+    `, [id, requestId, periodId, stage, modelId]);
   }
 
   recordGeneration(id, generationId) {
@@ -200,7 +202,7 @@ export class AgentStore {
 
   pendingAttempts() {
     return rows(this.pool, `
-      SELECT id, request_id AS requestId, tenant_id AS tenantId, period_id AS periodId, stage,
+      SELECT id, request_id AS requestId, period_id AS periodId, stage,
              model_id AS modelId, generation_id AS generationId, input_tokens AS inputTokens,
              output_tokens AS outputTokens, CAST(amount_usd AS CHAR) AS amountUsd
       FROM xme_agent_model_attempt

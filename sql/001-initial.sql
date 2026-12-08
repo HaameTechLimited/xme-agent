@@ -1,43 +1,39 @@
 CREATE TABLE IF NOT EXISTS xme_agent_conversation (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
-    tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
     customer_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
     title VARCHAR(120) NOT NULL,
     active_request_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
     active_until DATETIME(6),
     updated_at DATETIME(6) NOT NULL,
-    KEY idx_conversation_owner (tenant_id, customer_id, updated_at)
+    KEY idx_conversation_owner (customer_id, updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS xme_agent_turn (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
     conversation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
     customer_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
     client_message_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     question TEXT NOT NULL,
     status VARCHAR(16) NOT NULL,
     result JSON,
     created_at DATETIME(6) NOT NULL,
-    UNIQUE KEY uk_turn_idempotency (tenant_id, customer_id, client_message_id),
+    UNIQUE KEY uk_turn_idempotency (customer_id, client_message_id),
     KEY idx_turn_conversation (conversation_id, created_at),
     FOREIGN KEY (conversation_id) REFERENCES xme_agent_conversation(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS xme_agent_rate (
-    tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
     customer_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
     minute_bucket BIGINT NOT NULL,
     minute_count INT NOT NULL,
     day_bucket BIGINT NOT NULL,
     day_count INT NOT NULL,
-    PRIMARY KEY (tenant_id, customer_id)
+    PRIMARY KEY (customer_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS xme_agent_model_attempt (
     id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
     request_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
     period_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
     stage VARCHAR(16) NOT NULL,
     model_id VARCHAR(160) NOT NULL,

@@ -74,7 +74,7 @@ async function settle(store, upstreams, charge) {
   await store.charged(charge.id);
 }
 
-export function createModelRun({ subject, turn, settings, signal, store, upstreams, router }) {
+export function createModelRun({ turn, settings, signal, store, upstreams, router }) {
   let remaining = 7;
   let accountingFailure;
   const firstModel = router.model(settings.reasoningModels[0]);
@@ -83,9 +83,9 @@ export function createModelRun({ subject, turn, settings, signal, store, upstrea
     callSignal.throwIfAborted();
     if (accountingFailure) throw accountingFailure;
     if (remaining-- <= 0) throw new RequestError(422, "model_call_limit");
-    const periodId = await upstreams.credit(subject, callSignal);
+    const periodId = await upstreams.credit(callSignal);
     callSignal.throwIfAborted();
-    const info = { id: randomUUID(), requestId: turn.id, tenantId: subject.tenantId, periodId, stage, modelId: model.id };
+    const info = { id: randomUUID(), requestId: turn.id, periodId, stage, modelId: model.id };
     await store.newAttempt(info);
     let generationId = null;
     async function captureGeneration(id) {

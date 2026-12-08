@@ -8,10 +8,16 @@ function required(environment, name) {
   return environment[name];
 }
 
+export function deploymentBinding(environment = process.env) {
+  const saasTenantId = required(environment, "SAAS_TENANT_ID");
+  if (!/^[A-Za-z0-9._:-]{1,64}$/.test(saasTenantId)) throw new Error("Invalid SAAS_TENANT_ID");
+  return { saasTenantId, databaseUrl: required(environment, "DATABASE_URL") };
+}
+
 export function createRuntime(environment = process.env) {
   const config = {
     gatewayToken: required(environment, "GATEWAY_TOKEN"),
-    databaseUrl: required(environment, "DATABASE_URL"),
+    ...deploymentBinding(environment),
     crmUrl: required(environment, "CRM_ADAPTER_URL"),
     crmToken: required(environment, "CRM_ADAPTER_TOKEN"),
     saasUrl: required(environment, "SAAS_ADAPTER_URL"),

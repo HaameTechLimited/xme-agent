@@ -7,7 +7,7 @@ const toolNames = (value) => value === undefined || (Array.isArray(value) && val
 const policyText = (value) => text(value) && value.length <= 16000;
 const limit = (value) => Number.isSafeInteger(value) && value > 0 && value <= 1000000;
 
-export function createApi(baseUrl, token, errorCode, timeout = 4000) {
+function createApi(baseUrl, token, errorCode, saasTenantId) {
   const base = new URL(baseUrl);
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error("Invalid adapter URL");
@@ -15,12 +15,12 @@ export function createApi(baseUrl, token, errorCode, timeout = 4000) {
   return async (path, { method = "GET", subject, body, signal, idempotencyKey } = {}) => {
     const headers = { Accept: "application/json", Authorization: `Bearer ${token}` };
     if (subject) {
-      headers["X-Tenant-Id"] = subject.tenantId;
+      headers["X-Tenant-Id"] = saasTenantId;
       headers["X-Customer-Id"] = subject.customerId;
     }
     if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    const deadline = AbortSignal.timeout(timeout);
+    const deadline = AbortSignal.timeout(4000);
     try {
       const response = await fetch(new URL(path, base), {
         method,
@@ -41,9 +41,9 @@ export function createApi(baseUrl, token, errorCode, timeout = 4000) {
 }
 
 export function createUpstreams(config) {
-  const crm = createApi(config.crmUrl, config.crmToken, "crm_unavailable");
+  const crm = createApi(config.crmUrl, config.crmToken, "crm_unavailable", config.saasTenantId);
   const saas = createApi(config.saasUrl, config.saasToken, "saas_unavailable");
-  const tenant = (tenantId) => `/internal/xme/tenants/${encodeURIComponent(tenantId)}`;
+  const tenantPath = `/internal/xme/tenants/${encodeURIComponent(config.saasTenantId)}`;
 
   async function crmAccess(subject, signal) {
     const value = await crm("/internal/xme/access", { subject, signal });
@@ -57,7 +57,7 @@ export function createUpstreams(config) {
     async settings(subject, signal) {
       const [local, platform] = await Promise.all([
         crmAccess(subject, signal),
-        saas(tenant(subject.tenantId) + "/runtime", { signal }),
+        saas(tenantPath + "/runtime", { signal }),
       ]);
       if (local.enabled === false || platform?.enabled === false) throw new RequestError(403, "agent_disabled");
       if (!policyText(local.systemPrompt) || !policyText(local.guardRules) || !text(local.version) || !toolNames(local.toolNames)
@@ -105,8 +105,8 @@ export function createUpstreams(config) {
       }));
     },
 
-    async credit(subject, signal) {
-      const value = await saas(tenant(subject.tenantId) + "/credit", { signal });
+    async credit(signal) {
+      const value = await saas(tenantPath + "/credit", { signal });
       if (!value || !amount(value.available) || !text(value.periodId) || !value.periodId || value.periodId.length > 128) {
         throw new RequestError(503, "saas_unavailable");
       }
@@ -117,7 +117,7 @@ export function createUpstreams(config) {
     },
 
     async charge(attempt) {
-      await saas(tenant(attempt.tenantId) + "/credit/charges", {
+      await saas(tenantPath + "/credit/charges", {
         method: "POST",
         idempotencyKey: attempt.id,
         body: {

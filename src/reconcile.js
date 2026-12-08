@@ -3,6 +3,7 @@ import { reconcileAttempts } from "./models.js";
 
 const runtime = createRuntime();
 try {
+  await runtime.store.ready();
   await reconcileAttempts({
     ...runtime,
     reportError(attemptId) {

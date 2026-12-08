@@ -9,6 +9,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createHttpServer } from "../src/http.js";
 import { createOpenRouter, reconcileAttempts } from "../src/models.js";
 import { AgentStore } from "../src/store.js";
+import { legacyTenantTables, migrateSchema } from "../src/schema.js";
 import { createTurnService } from "../src/turn.js";
 import { createUpstreams } from "../src/upstreams.js";
 
@@ -73,11 +74,12 @@ async function fixture(t) {
   const state = {
     models: [], lookups: [], charges: new Map(), chargeCalls: [], available: 10, removeAfterFirstLookup: false,
     routerFailure: null, guardVerdict: "ALLOW", rejectChargeStage: null, waitOnGuard: null,
-    tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [],
+    tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], saasPaths: [],
   };
   const upstream = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, "http://localhost");
+      if (url.pathname.startsWith("/internal/xme/tenants/")) state.saasPaths.push(url.pathname);
       if (url.pathname.endsWith("/runtime")) {
         const tenantId = decodeURIComponent(url.pathname.split("/")[4]);
         return json(response, state.platformSettings[tenantId] ?? state.settings ?? settings);
@@ -155,7 +157,9 @@ async function fixture(t) {
   const baseUrl = await listen(upstream);
   const store = new AgentStore(pool);
   const router = createOpenRouter(baseUrl + "/api/v1", "test-key");
-  const upstreams = createUpstreams({ crmUrl: baseUrl, crmToken: "crm-token", saasUrl: baseUrl, saasToken: "saas-token" });
+  const upstreams = createUpstreams({
+    saasTenantId: tenant, crmUrl: baseUrl, crmToken: "crm-token", saasUrl: baseUrl, saasToken: "saas-token",
+  });
   const runtime = { store, router, upstreams };
   const newServer = () => createHttpServer({
     store, gatewayToken: "gateway-test",
@@ -166,7 +170,7 @@ async function fixture(t) {
   t.after(async () => {
     await Promise.all([new Promise((resolve) => server.close(resolve)), new Promise((resolve) => upstream.close(resolve)), pool.end()]);
   });
-  const headers = { Authorization: "Bearer gateway-test", "X-Tenant-Id": tenant, "X-Customer-Id": customer, "Content-Type": "application/json" };
+  const headers = { Authorization: "Bearer gateway-test", "X-Customer-Id": customer, "Content-Type": "application/json" };
   return {
     state, pool, runtime, headers,
     async restart() {
@@ -208,7 +212,6 @@ integration("简单余额直接交付卡片，只结算守卫，重送和追问�
   assert(state.lookups.every((id) => id === customer));
   const path = `/internal/agent/conversations/${conversationId}/messages`;
   assert.equal((await (await get(path)).json()).length, 4);
-  assert.equal((await get(path, { "X-Tenant-Id": "sandbox-b" })).status, 404);
   assert.equal((await get(path, { "X-Customer-Id": "other-customer" })).status, 404);
   assert.equal((await get(path, { Authorization: "Bearer wrong" })).status, 401);
   assert.equal((await chat({ ...input, message: "different" })).status, 409);
@@ -439,8 +442,9 @@ integration("每轮使用平台和租户配置快照，下一轮读取新版且�
   assert.doesNotMatch(promptMessages(state, "test/reasoning")[1], /租户甲旧口径/);
 
   assert.equal((await chat(question("给出我的帮助入口"), { "X-Tenant-Id": "sandbox-b" })).events.at(-1).event, "done");
-  assert.match(promptMessages(state, "test/reasoning")[2], /租户乙口径/);
-  assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /租户甲/);
+  assert.match(promptMessages(state, "test/reasoning")[2], /租户甲新口径/);
+  assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /租户乙口径/);
+  assert.deepEqual([...new Set(state.saasPaths.map((path) => path.split("/")[4]))], [tenant]);
 
   const [rows] = await pool.execute("SELECT result FROM xme_agent_turn WHERE id = ?", [last.data.requestId]);
   assert.deepEqual(rows[0].result.configVersions, { platform: "platform-v1", tenant: "tenant-v1" });
@@ -468,12 +472,13 @@ integration("租户知识只提供给当轮推理，停用后跨轮和旧会话�
   assert.doesNotMatch(promptMessages(state, "test/reasoning")[1], /蓝鲸入口/);
   assert.equal(state.searches.length, 1);
 
-  state.tenantSettings["sandbox-b"] = { ...crmSettings, knowledgeEnabled: true };
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.knowledge["sandbox-b"] = [{ ref: "kb-b-1", title: "乙帮助页", excerpt: "乙租户使用银鲤入口" }];
-  await chat(question("如何打开帮助页？"), { "X-Tenant-Id": "sandbox-b", "X-Customer-Id": "other-customer" });
-  assert.deepEqual(state.searches[1], { tenantId: "sandbox-b", customerId: "other-customer", query: "如何打开帮助页？", limit: 5 });
-  assert.match(promptMessages(state, "test/reasoning")[2], /银鲤入口/);
-  assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /蓝鲸入口/);
+  const spoofed = await chat(question("如何打开帮助页？"), { "X-Tenant-Id": "sandbox-b", "X-Customer-Id": "other-customer" });
+  assert.equal(spoofed.events.at(-1).event, "done");
+  assert.deepEqual(state.searches[1], { tenantId: tenant, customerId: "other-customer", query: "如何打开帮助页？", limit: 5 });
+  assert.match(promptMessages(state, "test/reasoning")[2], /蓝鲸入口/);
+  assert.doesNotMatch(promptMessages(state, "test/reasoning")[2], /银鲤入口/);
 });
 
 integration("租户和平台工具开关同时约束余额直出及 Pi 工具调用", async ({ chat, state }) => {
@@ -524,4 +529,51 @@ integration("自动压缩只读取会话上下文，当轮知识只传给正式�
   assert(summaries.length > 0);
   assert(summaries.every(({ messages }) => !JSON.stringify(messages).includes("红松入口")));
   assert.match(JSON.stringify(state.models.at(-1).messages), /红松入口/);
+});
+
+integration("旧库升级先核验全部租户，再保留会话、幂等键及待补回执", async ({ chat, pool, runtime, state }) => {
+  const input = question("旧会话里的帮助页在哪里？");
+  const first = await chat(input);
+  const result = first.events.at(-1);
+  assert.equal(result.event, "done");
+  const { requestId, conversationId } = result.data;
+
+  const db = await pool.getConnection();
+  try {
+    await db.query(`
+      ALTER TABLE xme_agent_conversation ADD tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
+        DROP INDEX idx_conversation_owner, ADD INDEX idx_conversation_owner (tenant_id, customer_id, updated_at);
+      ALTER TABLE xme_agent_turn ADD tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
+        DROP INDEX uk_turn_idempotency, ADD UNIQUE KEY uk_turn_idempotency (tenant_id, customer_id, client_message_id);
+      ALTER TABLE xme_agent_rate ADD tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a',
+        DROP PRIMARY KEY, ADD PRIMARY KEY (tenant_id, customer_id);
+      ALTER TABLE xme_agent_model_attempt ADD tenant_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT 'sandbox-a';
+    `);
+    await assert.rejects(runtime.store.ready(), /xme_agent_schema_requires_migration/);
+    await db.query("UPDATE xme_agent_model_attempt SET tenant_id = 'sandbox-b'");
+    await assert.rejects(migrateSchema(db, tenant), /xme_agent_tenant_mismatch: xme_agent_model_attempt/);
+    assert.equal((await legacyTenantTables(db)).length, 4);
+
+    await db.query("UPDATE xme_agent_model_attempt SET tenant_id = 'sandbox-a'");
+    const [attempts] = await db.execute("SELECT id FROM xme_agent_model_attempt WHERE request_id = ? AND stage = 'reasoning'", [requestId]);
+    const attemptId = attempts[0].id;
+    await db.execute("UPDATE xme_agent_model_attempt SET charged_at = NULL WHERE id = ?", [attemptId]);
+
+    await migrateSchema(db, tenant);
+    await migrateSchema(db, tenant);
+    assert.equal((await legacyTenantTables(db)).length, 0);
+    await runtime.store.ready();
+
+    assert.equal((await chat(input)).events.at(-1).data.requestId, requestId);
+    const continued = await chat(question("这个帮助页怎么返回？", conversationId));
+    assert.equal(continued.events.at(-1).event, "done");
+    assert(JSON.stringify(state.models.at(-1).messages).includes(input.message));
+
+    await reconcileAttempts({ ...runtime, reportError: () => assert.fail("reconciliation failed") });
+    const [charged] = await db.execute("SELECT charged_at AS chargedAt FROM xme_agent_model_attempt WHERE id = ?", [attemptId]);
+    assert(charged[0].chargedAt);
+    assert.deepEqual([...new Set(state.saasPaths.map((path) => path.split("/")[4]))], [tenant]);
+  } finally {
+    db.release();
+  }
 });
