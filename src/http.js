@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { RequestError, errorCode } from "./errors.js";
+import { replyText } from "./tools.js";
 
 const namespace = "/internal/agent";
 const idPattern = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -55,9 +56,9 @@ function send(response, event, data) {
 }
 
 function sendTurn(response, turn) {
-  const { text, card, code } = turn.result ?? {};
+  const text = replyText(turn.result);
+  const { code } = turn.result ?? {};
   if (text && turn.status !== "blocked" && !turn.streamed) send(response, "delta", { text });
-  if (card) send(response, "card", card);
   const event = turn.status === "completed" ? "done" : turn.status === "failed" ? "error" : turn.status;
   send(response, event, { requestId: turn.id, conversationId: turn.conversationId, status: turn.status,
     ...(turn.status === "blocked" ? { message: text } : {}), ...(code ? { code } : {}) });
@@ -65,8 +66,8 @@ function sendTurn(response, turn) {
 
 function historyMessages(turns) {
   return turns.flatMap(({ id, status, question, result }) => [
-    { requestId: id, role: "user", status, text: question, card: null },
-    ...(result ? [{ requestId: id, role: "assistant", status, text: result.text ?? "", card: result.card ?? null,
+    { requestId: id, role: "user", status, text: question },
+    ...(result ? [{ requestId: id, role: "assistant", status, text: replyText(result),
       ...(result.code ? { code: result.code } : {}) }] : []),
   ]);
 }

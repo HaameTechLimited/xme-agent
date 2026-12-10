@@ -8,15 +8,19 @@ function required(environment, name) {
   return environment[name];
 }
 
-function deploymentBinding(environment = process.env) {
-  const saasTenantCode = required(environment, "SAAS_TENANT_CODE");
-  if (!/^[A-Za-z0-9._:-]{1,64}$/.test(saasTenantCode)) throw new Error("Invalid SAAS_TENANT_CODE");
-  return { saasTenantCode, databaseUrl: required(environment, "DATABASE_URL") };
+export function createAgentPool(uri) {
+  const pool = createPool({ uri, timezone: "Z", connectTimeout: 5000, connectionLimit: 10, queueLimit: 50 });
+  pool.on("connection", (connection) => {
+    connection.query("SET SESSION time_zone = '+00:00'", (error) => {
+      if (error) connection.destroy();
+    });
+  });
+  return pool;
 }
 
 export async function createRuntime(environment = process.env) {
   const config = {
-    ...deploymentBinding(environment),
+    databaseUrl: required(environment, "DATABASE_URL"),
     crmUrl: required(environment, "CRM_ADAPTER_URL"),
     saasUrl: required(environment, "SAAS_ADAPTER_URL"),
     saasToken: required(environment, "SAAS_ADAPTER_TOKEN"),
@@ -25,10 +29,10 @@ export async function createRuntime(environment = process.env) {
     host: environment.HOST ?? "127.0.0.1",
     port: Number(environment.PORT ?? 8092),
   };
-  const pool = createPool({ uri: config.databaseUrl, connectTimeout: 5000, connectionLimit: 10, queueLimit: 50 });
+  const pool = createAgentPool(config.databaseUrl);
   const store = new AgentStore(pool);
   try {
-    config.crmToken = await store.clientToken();
+    Object.assign(config, await store.internalConfig());
     return { config, pool, store, upstreams: createUpstreams(config),
       router: createOpenRouter(config.routerUrl, config.routerKey) };
   } catch (error) {

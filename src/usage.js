@@ -3,10 +3,10 @@
 export async function reportUsage(store, upstreams) {
   const events = await store.usageEvents();
   let failure;
-  for (const { revision, ...event } of events) {
+  for (const event of events) {
     try {
       await upstreams.usage(event);
-      await store.usageReported(event.eventId, revision);
+      await store.usageReported(event.eventId, event.revision);
     } catch (error) {
       failure = error;
     }

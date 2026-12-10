@@ -34,21 +34,22 @@ export class AgentStore {
     await rows(this.pool, "SELECT conversation_id FROM xme_agent_pi_session LIMIT 0");
   }
 
-  gatewayToken() {
-    return this.#serviceToken("sys.internal.xme.gateway.service-token", "gateway_token_unconfigured");
-  }
-
-  clientToken() {
-    return this.#serviceToken("sys.internal.xme.client.service-token", "crm_adapter_token_unconfigured");
-  }
-
-  async #serviceToken(key, errorCode) {
-    const configs = await rows(this.pool, "SELECT config_value AS token FROM sys_config WHERE config_key = ?", [key]);
-    const token = configs[0]?.token;
-    if (configs.length !== 1 || typeof token !== "string" || token.length < 32 || /[^!-~]/.test(token)) {
-      throw new RequestError(503, errorCode);
+  async internalConfig() {
+    const tokenKey = "sys.internal.xme.client.service-token";
+    const tenantKey = "pay.gateway.app.id";
+    const configs = await rows(this.pool,
+      "SELECT config_key AS name, config_value AS value FROM sys_config WHERE config_key IN (?, ?)", [tokenKey, tenantKey]);
+    const tokens = configs.filter(({ name }) => name === tokenKey);
+    const crmToken = tokens[0]?.value;
+    if (tokens.length !== 1 || typeof crmToken !== "string" || crmToken.length < 32 || /[^!-~]/.test(crmToken)) {
+      throw new RequestError(503, "crm_adapter_token_unconfigured");
     }
-    return token;
+    const tenants = configs.filter(({ name }) => name === tenantKey);
+    const saasTenantCode = tenants[0]?.value;
+    if (tenants.length !== 1 || !/^[A-Za-z0-9._:-]{1,64}$/.test(saasTenantCode ?? "")) {
+      throw new RequestError(503, "crm_tenant_code_unconfigured");
+    }
+    return { crmToken, saasTenantCode };
   }
 
   async recoverExpired(db, id, requestId) {
@@ -85,7 +86,7 @@ export class AgentStore {
     });
   }
 
-  async begin(subject, input, limits) {
+  async begin(subject, input) {
     const id = randomUUID();
     const conversationId = input.conversationId ?? randomUUID();
     try {
@@ -102,18 +103,17 @@ export class AgentStore {
           }
         } else {
           await rows(db, `
-            INSERT INTO xme_agent_conversation(conversation_id, customer_id, title, updated_at)
-            VALUES (?, ?, ?, UTC_TIMESTAMP(6))
+            INSERT INTO xme_agent_conversation(conversation_id, customer_id, title)
+            VALUES (?, ?, ?)
           `, [conversationId, subject.customerId, [...input.message].slice(0, 60).join("")]);
         }
-        await this.checkRate(db, subject, limits);
         await rows(db, `
-          INSERT INTO xme_agent_turn(request_id, conversation_id, customer_id, client_message_id, question, status, created_at)
-          VALUES (?, ?, ?, ?, ?, 'running', UTC_TIMESTAMP(6))
+          INSERT INTO xme_agent_turn(request_id, conversation_id, customer_id, client_message_id, question, status)
+          VALUES (?, ?, ?, ?, ?, 'running')
         `, [id, conversationId, subject.customerId, input.clientMessageId, input.message]);
         await rows(db, `
           UPDATE xme_agent_conversation SET active_request_id = ?,
-          active_until = TIMESTAMPADD(SECOND, 120, UTC_TIMESTAMP(6)), updated_at = UTC_TIMESTAMP(6) WHERE conversation_id = ?
+          active_until = TIMESTAMPADD(SECOND, 120, UTC_TIMESTAMP(6)) WHERE conversation_id = ?
         `, [id, conversationId]);
         return { id, conversationId, question: input.message, status: "running" };
       });
@@ -167,8 +167,7 @@ export class AgentStore {
         `, [turn.conversationId, snapshot, snapshot]);
       }
       await rows(db, `
-        UPDATE xme_agent_conversation SET active_request_id = NULL, active_until = NULL,
-        updated_at = UTC_TIMESTAMP(6) WHERE conversation_id = ?
+        UPDATE xme_agent_conversation SET active_request_id = NULL, active_until = NULL WHERE conversation_id = ?
       `, [turn.conversationId]);
       return true;
     });
@@ -177,7 +176,7 @@ export class AgentStore {
   list(subject) {
     return rows(this.pool, `
       SELECT conversation_id AS id, title FROM xme_agent_conversation WHERE customer_id = ?
-      ORDER BY updated_at DESC, conversation_id DESC LIMIT 100
+      ORDER BY updated_at DESC, id DESC LIMIT 100
     `, [subject.customerId]);
   }
 
@@ -188,41 +187,56 @@ export class AgentStore {
     if (!conversation) throw new RequestError(404, "conversation_not_found");
     const history = await rows(this.pool, `
       SELECT ${turnFields} FROM xme_agent_turn WHERE conversation_id = ?
-      ORDER BY created_at DESC, request_id DESC LIMIT 100
+      ORDER BY created_at DESC, id DESC LIMIT 100
     `, [conversationId]);
     return history.reverse();
   }
 
-  newAttempt({ id, requestId, periodId, stage, modelId }) {
-    return rows(this.pool, `
-      INSERT INTO xme_agent_model_attempt(attempt_id, request_id, period_id, stage, model_id, created_at)
-      VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(6))
+  newAttempt({ id, requestId, periodId, stage, modelId }, subject, limits) {
+    const insert = (db) => rows(db, `
+      INSERT INTO xme_agent_model_attempt(attempt_id, request_id, period_id, stage, model_id)
+      VALUES (?, ?, ?, ?, ?)
     `, [id, requestId, periodId, stage, modelId]);
+    if (stage === "guard") return insert(this.pool);
+    return this.transaction(async (db) => {
+      await this.checkRate(db, subject, limits);
+      return insert(db);
+    });
   }
 
   recordGeneration(id, generationId) {
-    return rows(this.pool, "UPDATE xme_agent_model_attempt SET generation_id = ? WHERE attempt_id = ? AND generation_id IS NULL",
-      [generationId, id]);
+    return rows(this.pool, `
+      UPDATE xme_agent_model_attempt SET generation_id = ?, usage_dirty = 1, usage_revision = usage_revision + 1
+      WHERE attempt_id = ? AND generation_id IS NULL
+    `, [generationId, id]);
   }
 
-  recordReceipt(id, { outcome, inputTokens, outputTokens, amountUsd, latencyMs }) {
+  recordReceipt(id, { outcome, inputTokens, outputTokens, amountUsd, latencyMs, generationId,
+    cacheReadTokens, cacheWriteTokens, reasoningTokens }) {
     return rows(this.pool, `
       UPDATE xme_agent_model_attempt
       SET outcome = IF(outcome = 'in_progress', ?, outcome),
-          input_tokens = COALESCE(?, input_tokens), output_tokens = COALESCE(?, output_tokens),
+          generation_id = COALESCE(generation_id, ?),
+          input_tokens = COALESCE(input_tokens, ?), output_tokens = COALESCE(output_tokens, ?),
+          cache_read_tokens = COALESCE(cache_read_tokens, ?), cache_write_tokens = COALESCE(cache_write_tokens, ?),
+          reasoning_tokens = COALESCE(reasoning_tokens, ?),
           amount_usd = COALESCE(amount_usd, ?), latency_ms = COALESCE(latency_ms, ?),
           usage_dirty = 1, usage_revision = usage_revision + 1
       WHERE attempt_id = ?
-    `, [outcome, inputTokens, outputTokens, amountUsd, latencyMs ?? null, id]);
+    `, [outcome, generationId ?? null, inputTokens, outputTokens, cacheReadTokens ?? null,
+      cacheWriteTokens ?? null, reasoningTokens ?? null, amountUsd, latencyMs ?? null, id]);
   }
 
   usageEvents() {
     return rows(this.pool, `
-      SELECT attempt_id AS eventId, model_id AS dimension, usage_revision AS revision,
-             TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',created_at) DIV 1000 AS occurredAt,
+      SELECT attempt_id AS eventId, request_id AS requestId, generation_id AS generationId,
+             stage, model_id AS dimension, usage_revision AS revision,
+             TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', created_at) * 1000 AS occurredAt,
              CASE outcome WHEN 'completed' THEN 'success' WHEN 'failed' THEN 'failed'
-                  WHEN 'aborted' THEN 'failed' ELSE 'pending' END AS outcome,
-             input_tokens AS inputTokens, output_tokens AS outputTokens, latency_ms AS latencyMs
+                  WHEN 'aborted' THEN 'aborted' ELSE 'pending' END AS outcome,
+             input_tokens AS inputTokens, output_tokens AS outputTokens, latency_ms AS latencyMs,
+             cache_read_tokens AS cacheReadTokens, cache_write_tokens AS cacheWriteTokens,
+             reasoning_tokens AS reasoningTokens, CAST(amount_usd AS CHAR) AS amountUsd
       FROM xme_agent_model_attempt WHERE usage_dirty = 1 ORDER BY id LIMIT 100
     `);
   }
@@ -239,8 +253,8 @@ export class AgentStore {
              output_tokens AS outputTokens, CAST(amount_usd AS CHAR) AS amountUsd
       FROM xme_agent_model_attempt
       WHERE charged_at IS NULL AND (amount_usd IS NOT NULL OR
-          (generation_id IS NOT NULL AND created_at < TIMESTAMPADD(SECOND, -120, UTC_TIMESTAMP(6))))
-      ORDER BY created_at, attempt_id
+          (generation_id IS NOT NULL AND created_at < TIMESTAMPADD(SECOND, -120, UTC_TIMESTAMP())))
+      ORDER BY created_at, id
     `);
   }
 

@@ -68,7 +68,7 @@ export async function openPiSession({ modelRun, modelRuntime, entries, systemPro
   await resourceLoader.reload();
   const { session } = await createAgentSession({
     cwd, agentDir: cwd, modelRuntime, sessionManager, settingsManager, resourceLoader,
-    model: modelRun.firstModel, thinkingLevel: "off",
+    model: modelRun.reasoningModel, thinkingLevel: "off",
     tools: tools.map(({ name }) => name), customTools: tools,
   });
 
@@ -84,9 +84,9 @@ export async function openPiSession({ modelRun, modelRuntime, entries, systemPro
       if (!promptStarted && !event.aborted && event.result) checkpoint = snapshot(sessionManager);
     }
   });
-  session.agent.streamFunction = (model, context, options) => compacting
-    ? modelRun.stream(model, context, options, "compaction")
-    : modelRun.stream(model, prepareReasoning(context), options, "reasoning");
+  session.agent.streamFunction = (_model, context, options) => compacting
+    ? modelRun.stream(context, options, "compaction")
+    : modelRun.stream(prepareReasoning(context), options, "reasoning");
   session.agent.toolExecution = "sequential";
 
   return {
@@ -95,7 +95,7 @@ export async function openPiSession({ modelRun, modelRuntime, entries, systemPro
     snapshot() {
       if (!restricted()) return snapshot(sessionManager);
       const safe = SessionManager.inMemory(cwd, undefined, [...(checkpoint ?? safeBase)]);
-      appendRestrictedTurn(safe, modelRun.firstModel);
+      appendRestrictedTurn(safe, modelRun.reasoningModel);
       return snapshot(safe);
     },
   };

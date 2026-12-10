@@ -72,23 +72,16 @@ export function createUpstreams(config) {
           || (local.knowledgeEnabled !== undefined && typeof local.knowledgeEnabled !== "boolean")) {
         throw new RequestError(503, "crm_unavailable");
       }
-      const reasoningTemperature = platform?.reasoningTemperature ?? 0.2;
-      const reasoningMaxTokens = platform?.reasoningMaxTokens ?? 800;
-      if (platform?.enabled !== true || !modelId(platform.guardModel) || !Array.isArray(platform.reasoningModels)
-          || platform.reasoningModels.length === 0 || platform.reasoningModels.length > 3
-          || !platform.reasoningModels.every(modelId) || !policyText(platform.systemPrompt)
+      if (platform?.enabled !== true || !modelId(platform.guardModel) || !modelId(platform.reasoningModel)
+          || !policyText(platform.systemPrompt)
           || (platform.tenantPrompt !== undefined && (!text(platform.tenantPrompt) || platform.tenantPrompt.length > 2000))
-          || !Number.isFinite(reasoningTemperature) || reasoningTemperature < 0 || reasoningTemperature > 2
-          || !Number.isInteger(reasoningMaxTokens) || reasoningMaxTokens < 1 || reasoningMaxTokens > 2048
           || !policyText(platform.guardRules) || !text(platform.version) || !toolNames(platform.toolNames)
           || !limit(platform.limits?.perMinute) || !limit(platform.limits?.perDay)) {
         throw new RequestError(503, "saas_unavailable");
       }
       return {
         guardModel: platform.guardModel,
-        reasoningModels: [...new Set(platform.reasoningModels)],
-        reasoningTemperature,
-        reasoningMaxTokens,
+        reasoningModel: platform.reasoningModel,
         platform: {
           version: platform.version, systemPrompt: platform.systemPrompt, guardRules: platform.guardRules,
           toolNames: platform.toolNames,

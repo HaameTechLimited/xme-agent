@@ -67,17 +67,17 @@ export function createTurnService({ store, upstreams, router }) {
         return { replay: previous };
       }
       const config = await upstreams.settings(subject, signal);
-      await upstreams.credit(signal);
+      const periodId = await upstreams.credit(signal);
       signal.throwIfAborted();
-      const turn = await store.begin(subject, input, config.limits);
+      const turn = await store.begin(subject, input);
       if (turn.status !== "running") {
         await verifyStored(subject, turn.result, signal);
         return { replay: turn };
       }
-      return { turn, config };
+      return { turn, config, periodId };
     },
 
-    async run(subject, { turn, config }, signal, onDelta) {
+    async run(subject, { turn, config, periodId }, signal, onDelta) {
       let emitted = "";
       let status = "completed";
       let result;
@@ -86,7 +86,7 @@ export function createTurnService({ store, upstreams, router }) {
         const history = await store.history(subject, turn.conversationId);
         const previous = history.findLast((item) => item.status === "completed" && item.result?.selected)?.result.selected;
         const question = turn.question;
-        const modelRun = createModelRun({ turn, settings: config, signal, store, upstreams, router });
+        const modelRun = createModelRun({ turn, subject, periodId, settings: config, signal, store, upstreams, router });
         const reference = previous ? { suffix: previous.suffix, currency: previous.currency } : null;
         const allowed = await modelRun.guard(question, reference, guardPrompt(config));
         signal.throwIfAborted();

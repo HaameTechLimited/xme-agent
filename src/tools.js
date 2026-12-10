@@ -54,8 +54,28 @@ export function resultIds(data) {
   });
 }
 
-function visibleBalance({ suffix, currency, balance, dataTime }) {
-  return { suffix, currency, balance, dataTime };
+function balanceText(kind, { suffix, currency, balance, dataTime }) {
+  const account = kind === "wallet" ? "钱包" : suffix ? `尾号 ${suffix} 的交易账户` : "交易账户";
+  const text = balance == null ? `${account}暂无余额数据。` : `${account}余额为 ${currency} ${balance}。`;
+  return dataTime ? `${text}数据时间为 ${dataTime}。` : text;
+}
+
+function choicesText(options, prompt) {
+  return `${prompt}：${options.join("，或")}。`;
+}
+
+export function replyText(result) {
+  const text = result?.text ?? "";
+  const card = result?.card;
+  // Older conversations stored balance and clarification results as cards.
+  if (card?.type === "clarification") {
+    return choicesText(card.options, text ? `${text}可选项` : "请选择要查询的余额");
+  }
+  if (card?.type === "wallet_balance" || card?.type === "trading_balance") {
+    const kind = card.type === "wallet_balance" ? "wallet" : "trading";
+    return card.items.map((item) => balanceText(kind, item)).join("\n");
+  }
+  return text;
 }
 
 function balanceIntent(question) {
@@ -84,7 +104,7 @@ async function directBalance(question, previous, fetchBalances, enabled) {
     const options = [];
     if (enabled(WALLET)) options.push("查询我的钱包余额");
     if (enabled(TRADING)) options.push("查询我的交易账户余额");
-    return { card: { type: "clarification", options } };
+    return { text: choicesText(options, "请选择要查询的余额") };
   }
   let matches = await fetchBalances(kind);
   const suffix = question.match(accountSuffix)?.[1];
@@ -106,17 +126,14 @@ async function directBalance(question, previous, fetchBalances, enabled) {
     for (const option of options) counts.set(option, (counts.get(option) ?? 0) + 1);
     const uniqueOptions = options.filter((option) => counts.get(option) === 1);
     if (uniqueOptions.length === 0) return { text: "有多条记录匹配，请到相应的账户页面确认。" };
-    return {
-      text: uniqueOptions.length < matches.length ? "这里只列出可区分的记录，请到相应账户页面查看更多。" : "请选择要查询的账户。",
-      card: { type: "clarification", options: uniqueOptions },
-      references,
-    };
+    const note = uniqueOptions.length < matches.length ? "这里只列出可区分的记录，请到相应账户页面查看更多。" : "";
+    return { text: choicesText(uniqueOptions, "请选择要查询的账户") + note, references };
   }
+  const [match] = matches;
   return {
-    text: "已查询当前余额。",
-    card: { type: kind === "wallet" ? "wallet_balance" : "trading_balance", items: matches.map(visibleBalance) },
+    text: balanceText(kind, match),
     references,
-    selected: { kind, id: matches[0].id, suffix: matches[0].suffix, currency: matches[0].currency },
+    selected: { kind, id: match.id, suffix: match.suffix, currency: match.currency },
   };
 }
 
