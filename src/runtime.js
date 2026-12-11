@@ -22,7 +22,7 @@ export async function createRuntime(environment = process.env) {
   const config = {
     databaseUrl: required(environment, "DATABASE_URL"),
     crmUrl: required(environment, "CRM_ADAPTER_URL"),
-    saasUrl: required(environment, "SAAS_ADAPTER_URL"),
+    saasUrl: required(environment, "HCS_SAAS_URL"),
     saasToken: required(environment, "SAAS_ADAPTER_TOKEN"),
     routerUrl: environment.OPENROUTER_BASE_URL ?? "https://openrouter.ai/api/v1",
     routerKey: required(environment, "OPENROUTER_API_KEY"),
