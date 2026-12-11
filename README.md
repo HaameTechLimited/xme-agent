@@ -6,6 +6,8 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一租户数据库和 CRM Client 地址。用 [.env.example](.env.example) 配置进程环境。
 
+Agent 通过 `HCS_SAAS_URL` 访问 SaaS。将 SaaS 租户凭据映射 `XME_SAAS_TENANT_TOKENS` 中对应租户的值注入 Agent 的 `HCS_SAAS_XME_AGENT_SERVICE_TOKEN`。
+
 首次部署 XME 时，在已初始化的 CRM 租户库执行 [001-initial.sql](sql/001-initial.sql)。脚本创建五张 XME 表，并在 `sys_config` 预留 `sys.internal.xme.client.service-token`。填写至少 32 位可见 ASCII 的随机密钥，供 XME 调用 CRM Client 和 CRM 登录网关转发到 XME 共用。
 
 两端在启动时读取对应密钥和 `sys_config` 中 `pay.gateway.app.id` 的租户编码，轮换凭据后重启调用双方。租户库默认字符集为 `utf8mb3`，排序规则为 `utf8mb3_general_ci`。

@@ -267,11 +267,12 @@ integration("两个调用方向共用租户库凭据，重启后同时使用轮�
 
 integration("启动从租户库读取凭据和保留前导零的租户编码", async ({ pool, baseUrl }) => {
   const environment = { DATABASE_URL: databaseUrl, CRM_ADAPTER_URL: baseUrl, HCS_SAAS_URL: baseUrl,
-    SAAS_ADAPTER_TOKEN: "saas-token", OPENROUTER_API_KEY: "test-key", SAAS_TENANT_CODE: "unused-env-tenant" };
+    HCS_SAAS_XME_AGENT_SERVICE_TOKEN: "saas-token", OPENROUTER_API_KEY: "test-key", SAAS_TENANT_CODE: "unused-env-tenant" };
   const runtime = await createRuntime(environment);
   try {
     assert.equal(runtime.config.saasTenantCode, tenant);
     assert.equal(runtime.config.crmToken, serviceSecret);
+    assert.equal(runtime.config.saasToken, environment.HCS_SAAS_XME_AGENT_SERVICE_TOKEN);
   } finally {
     await runtime.pool.end();
   }

@@ -23,7 +23,7 @@ export async function createRuntime(environment = process.env) {
     databaseUrl: required(environment, "DATABASE_URL"),
     crmUrl: required(environment, "CRM_ADAPTER_URL"),
     saasUrl: required(environment, "HCS_SAAS_URL"),
-    saasToken: required(environment, "SAAS_ADAPTER_TOKEN"),
+    saasToken: required(environment, "HCS_SAAS_XME_AGENT_SERVICE_TOKEN"),
     routerUrl: environment.OPENROUTER_BASE_URL ?? "https://openrouter.ai/api/v1",
     routerKey: required(environment, "OPENROUTER_API_KEY"),
     host: environment.HOST ?? "127.0.0.1",
