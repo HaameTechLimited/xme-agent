@@ -68,14 +68,14 @@ export function createUpstreams(config) {
         saas(tenantPath + "/runtime", { signal }),
       ]);
       if (local.enabled === false || platform?.enabled === false) throw new RequestError(403, "agent_disabled");
-      if (!policyText(local.systemPrompt) || !policyText(local.guardRules) || !text(local.version) || !toolNames(local.toolNames)
+      if (!policyText(local.systemPrompt) || !text(local.version) || !toolNames(local.toolNames)
           || (local.knowledgeEnabled !== undefined && typeof local.knowledgeEnabled !== "boolean")) {
         throw new RequestError(503, "crm_unavailable");
       }
       if (platform?.enabled !== true || !modelId(platform.guardModel) || !modelId(platform.reasoningModel)
           || !policyText(platform.systemPrompt)
           || (platform.tenantPrompt !== undefined && (!text(platform.tenantPrompt) || platform.tenantPrompt.length > 2000))
-          || !policyText(platform.guardRules) || !text(platform.version) || !toolNames(platform.toolNames)
+          || !policyText(platform.guardRules) || !platform.guardRules.trim() || !text(platform.version) || !toolNames(platform.toolNames)
           || !limit(platform.limits?.perMinute) || !limit(platform.limits?.perDay)) {
         throw new RequestError(503, "saas_unavailable");
       }
@@ -88,7 +88,7 @@ export function createUpstreams(config) {
         },
         tenant: {
           version: local.version, systemPrompt: local.systemPrompt.trim() ? local.systemPrompt : (platform.tenantPrompt ?? ""),
-          guardRules: local.guardRules,
+          tone: local.tone,
           toolNames: local.toolNames, knowledgeEnabled: local.knowledgeEnabled === true,
         },
         limits: platform.limits,

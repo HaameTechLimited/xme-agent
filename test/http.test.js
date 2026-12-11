@@ -25,7 +25,7 @@ const answerSignature = {
 };
 const settings = {
   enabled: true, version: "1", guardModel, reasoningModel,
-  guardRules: "", systemPrompt: "", limits: { perMinute: 30, perDay: 100 },
+  guardRules: "只输出 ALLOW 或 BLOCK。", systemPrompt: "", limits: { perMinute: 30, perDay: 100 },
 };
 const crmSettings = { enabled: true, version: "1", guardRules: "", systemPrompt: "" };
 const tenant = "0018";
@@ -700,7 +700,10 @@ integration("每轮使用平台和租户配置快照，下一轮读取新版且�
   const firstReply = await first;
   const last = firstReply.events.at(-1);
   assert.equal(last.event, "done");
-  assert.match(promptMessages(state, guardModel)[0], /平台守卫规约.*租户甲旧守卫/);
+  assert.deepEqual(JSON.parse(promptMessages(state, guardModel)[0]), [
+    { role: "system", content: "平台守卫规约" },
+    { role: "user", content: "怎么打开帮助中心？" },
+  ]);
   assert.match(promptMessages(state, reasoningModel)[0], /平台答复规约.*租户甲旧口径/);
   const retried = await chat(question("继续说明", last.data.conversationId));
   assert.equal(retried.events.at(-1).event, "done");

@@ -167,10 +167,10 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     reasoningModel,
     get requestFailure() { return requestFailure; },
 
-    async guard(question, reference, systemPrompt) {
+    async guard(question) {
       const context = normalizeContext({
-        systemPrompt,
-        messages: [{ role: "user", content: JSON.stringify({ question, reference }), timestamp: Date.now() }],
+        systemPrompt: settings.platform.guardRules,
+        messages: [{ role: "user", content: question, timestamp: Date.now() }],
       });
       const message = await attempt(guardModel, context, "guard", () => {}, signal, 16);
       if (message.stopReason === "error" || message.stopReason === "aborted") {

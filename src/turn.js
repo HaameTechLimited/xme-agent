@@ -1,6 +1,6 @@
 import { createModelRun, textOf } from "./models.js";
 import { openPiSession } from "./pi-session.js";
-import { addKnowledge, answerPrompt, guardPrompt } from "./prompts.js";
+import { addKnowledge, answerPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 
@@ -83,17 +83,16 @@ export function createTurnService({ store, upstreams, router }) {
       let result;
       let checkpoint;
       try {
-        const history = await store.history(subject, turn.conversationId);
-        const previous = history.findLast((item) => item.status === "completed" && item.result?.selected)?.result.selected;
         const question = turn.question;
         const modelRun = createModelRun({ turn, subject, periodId, settings: config, signal, store, upstreams, router });
-        const reference = previous ? { suffix: previous.suffix, currency: previous.currency } : null;
-        const allowed = await modelRun.guard(question, reference, guardPrompt(config));
+        const allowed = await modelRun.guard(question);
         signal.throwIfAborted();
         if (!allowed) {
           status = "blocked";
           result = { text: "这条请求无法处理，请换个问题。" };
         } else {
+          const history = await store.history(subject, turn.conversationId);
+          const previous = history.findLast((item) => item.status === "completed" && item.result?.selected)?.result.selected;
           const fetchTool = (name, args, scopedSignal) => upstreams.clientTool(subject, name, args, scopedSignal);
           const tools = createTurnTools({ question, config, fetchTool, signal });
           result = await tools.directReply(previous);
