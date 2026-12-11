@@ -8,7 +8,7 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 Agent 通过 `HCS_SAAS_URL` 访问 SaaS。将 SaaS 租户凭据映射 `XME_SAAS_TENANT_TOKENS` 中对应租户的值注入 Agent 的 `HCS_SAAS_XME_AGENT_SERVICE_TOKEN`。
 
-首次部署 XME 时，在已初始化的 CRM 租户库执行 [001-initial.sql](sql/001-initial.sql)。脚本创建五张 XME 表，并在 `sys_config` 预留 `sys.internal.xme.client.service-token`。填写至少 32 位可见 ASCII 的随机密钥，供 XME 调用 CRM Client 和 CRM 登录网关转发到 XME 共用。
+首次部署 XME 时，在已初始化的 CRM 租户库执行 [xme-agent.sql](sql/xme-agent.sql)。脚本创建五张 XME 表，并在 `sys_config` 预留 `sys.internal.xme.client.service-token`。填写至少 32 位可见 ASCII 的随机密钥，供 XME 调用 CRM Client 和 CRM 登录网关转发到 XME 共用。
 
 两端在启动时读取对应密钥和 `sys_config` 中 `pay.gateway.app.id` 的租户编码，轮换凭据后重启调用双方。租户库默认字符集为 `utf8mb3`，排序规则为 `utf8mb3_general_ci`。
 
@@ -30,6 +30,6 @@ Pi SDK 负责同会话续接和自动压缩。MySQL 保存裁剪后的会话快�
 使用相同字符集和排序规则创建独立的 `xme_agent_test` 库。先用 CRM 仓库的 `crm-client/client-api/src/test/resources/mcp/config-fixture.sql` 初始化测试用的 `sys_config`，再执行同一份 XME SQL。测试会清空该库的 XME 表，使用实际的 Pi SDK 和 MySQL，以及模拟的 CRM、SaaS 和 OpenRouter HTTP 上游。
 
 ```sh
-mysql --host=127.0.0.1 --user=test-user --password xme_agent_test < sql/001-initial.sql
+mysql --host=127.0.0.1 --user=test-user --password xme_agent_test < sql/xme-agent.sql
 XME_TEST_DATABASE_URL='mysql://test-user:password@127.0.0.1:3306/xme_agent_test' npm test
 ```
