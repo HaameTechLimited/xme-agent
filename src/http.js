@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { RequestError, errorCode } from "./errors.js";
-import { replyText } from "./tools.js";
+import { bindTurn, failureFields, log, traceId, withTrace } from "./logging.js";
 
 const namespace = "/internal/agent";
 const idPattern = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -56,8 +56,7 @@ function send(response, event, data) {
 }
 
 function sendTurn(response, turn) {
-  const text = replyText(turn.result);
-  const { code } = turn.result ?? {};
+  const { text = "", code } = turn.result ?? {};
   if (text && turn.status !== "blocked" && !turn.streamed) send(response, "delta", { text });
   const event = turn.status === "completed" ? "done" : turn.status === "failed" ? "error" : turn.status;
   send(response, event, { requestId: turn.id, conversationId: turn.conversationId, status: turn.status,
@@ -67,14 +66,20 @@ function sendTurn(response, turn) {
 function historyMessages(turns) {
   return turns.flatMap(({ id, status, question, result }) => [
     { requestId: id, role: "user", status, text: question },
-    ...(result ? [{ requestId: id, role: "assistant", status, text: replyText(result),
+    ...(result ? [{ requestId: id, role: "assistant", status, text: result.text ?? "",
       ...(result.code ? { code: result.code } : {}) }] : []),
   ]);
 }
 
 export function createHttpServer({ store, turns, gatewayToken }) {
-  return createServer(async (request, response) => {
-    const path = new URL(request.url, "http://localhost").pathname;
+  return createServer((request, response) =>
+    withTrace(request.headers["x-trace-id"], () => handle(request, response)));
+
+  async function handle(request, response) {
+    const start = performance.now();
+    const { pathname: path, searchParams } = new URL(request.url, "http://localhost");
+    const chat = request.method === "POST" && path === namespace + "/chat";
+    response.setHeader("X-Trace-Id", traceId());
     const disconnect = new AbortController();
     response.on("close", () => disconnect.abort());
     const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(85000)]);
@@ -89,9 +94,12 @@ export function createHttpServer({ store, turns, gatewayToken }) {
         return;
       }
       const subject = authenticate(request, gatewayToken);
-      if (request.method === "POST" && path === namespace + "/chat") {
+      if (chat) {
         const input = await readChat(request);
+        log.info({ event: "chat.received", client_message_id: input.clientMessageId,
+          conversation_id: input.conversationId }, "Chat received");
         const started = await turns.start(subject, input, signal);
+        bindTurn(started.replay ?? started.turn);
         response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
         response.write(": connected\n\n");
@@ -104,6 +112,15 @@ export function createHttpServer({ store, turns, gatewayToken }) {
           });
           sendTurn(response, turn);
           response.end();
+          const fields = { status: turn.status, replay: Boolean(started.replay),
+            duration_ms: Math.round(performance.now() - start), error_code: turn.result?.code };
+          if (turn.status === "interrupted" || disconnect.signal.aborted) {
+            log.warn({ ...fields, event: "chat.interrupted" }, "Chat interrupted");
+          } else if (turn.status === "failed") {
+            log.error({ ...fields, event: "chat.failed" }, "Chat failed");
+          } else {
+            log.info({ ...fields, event: "chat.completed" }, "Chat completed");
+          }
         } finally {
           clearInterval(heartbeat);
         }
@@ -115,20 +132,32 @@ export function createHttpServer({ store, turns, gatewayToken }) {
       }
       const match = path.match(/^\/internal\/agent\/conversations\/([^/]+)\/messages$/);
       if (request.method === "GET" && match && uuidPattern.test(match[1])) {
-        json(response, 200, historyMessages(await turns.history(subject, match[1].toLowerCase(), signal)));
+        const before = searchParams.get("before");
+        if (before !== null && !uuidPattern.test(before)) throw new RequestError(400, "invalid_cursor");
+        const page = await turns.history(subject, match[1].toLowerCase(), signal, before?.toLowerCase());
+        json(response, 200, historyMessages(page));
         return;
       }
       throw new RequestError(404, "not_found");
     } catch (error) {
       const code = errorCode(error);
-      if (!(error instanceof RequestError)) console.error("xme_agent_request_failed", error.code ?? error.name);
+      const status = error instanceof RequestError ? error.status : 503;
+      const fields = { event: chat ? "chat.failed" : "request.failed", ...failureFields(error),
+        duration_ms: Math.round(performance.now() - start), http_status: status };
+      if (chat && signal.aborted) {
+        log.warn({ ...fields, event: "chat.interrupted" }, "Chat interrupted");
+      } else if (status < 500) {
+        log.warn(fields, "Request rejected");
+      } else {
+        log.error(fields, "Request failed");
+      }
       if (response.destroyed) return;
       if (response.headersSent) {
         send(response, "error", { code });
         response.end();
       } else {
-        json(response, error instanceof RequestError ? error.status : 503, { code });
+        json(response, status, { code });
       }
     }
-  });
+  }
 }

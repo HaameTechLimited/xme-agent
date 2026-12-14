@@ -2,6 +2,13 @@ import { randomUUID } from "node:crypto";
 import { RequestError } from "./errors.js";
 
 const turnFields = "request_id AS id, conversation_id AS conversationId, question, status, response_payload AS result";
+const recentTurns = (before) => `
+  FROM xme_agent_turn t JOIN xme_agent_conversation c USING (conversation_id, customer_id)
+  WHERE t.conversation_id = ? AND t.customer_id = ?
+    ${before ? `AND (t.created_at, t.id) < (
+      SELECT created_at, id FROM xme_agent_turn WHERE request_id = ? AND conversation_id = ? AND customer_id = ?
+    )` : ""}
+  ORDER BY t.created_at DESC, t.id DESC LIMIT 100`;
 
 async function rows(db, sql, params = []) {
   const [result] = await db.execute(sql, params);
@@ -180,16 +187,28 @@ export class AgentStore {
     `, [subject.customerId]);
   }
 
-  async history(subject, conversationId) {
-    const [conversation] = await rows(this.pool, `
-      SELECT conversation_id FROM xme_agent_conversation WHERE conversation_id = ? AND customer_id = ?
+  async history(subject, conversationId, before) {
+    const params = [conversationId, subject.customerId];
+    if (before) params.push(before, conversationId, subject.customerId);
+    const history = await rows(this.pool, `SELECT ${turnFields} ${recentTurns(before)}`, params);
+    if (history.length) return history.reverse();
+    // 仅当没有轮次时区分空会话和无权访问。直接 LEFT JOIN 会使长会话先全量排序。
+    const [owner] = await rows(this.pool,
+      "SELECT 1 FROM xme_agent_conversation WHERE conversation_id = ? AND customer_id = ?",
+      [conversationId, subject.customerId]);
+    if (!owner) throw new RequestError(404, "conversation_not_found");
+    return [];
+  }
+
+  async latestSelection(subject, conversationId) {
+    const [row] = await rows(this.pool, `
+      SELECT selected FROM (
+        SELECT t.id, t.created_at, t.status, t.response_payload->'$.selected' AS selected ${recentTurns()}
+      ) recent
+      WHERE status = 'completed' AND selected IS NOT NULL
+      ORDER BY created_at DESC, id DESC LIMIT 1
     `, [conversationId, subject.customerId]);
-    if (!conversation) throw new RequestError(404, "conversation_not_found");
-    const history = await rows(this.pool, `
-      SELECT ${turnFields} FROM xme_agent_turn WHERE conversation_id = ?
-      ORDER BY created_at DESC, id DESC LIMIT 100
-    `, [conversationId]);
-    return history.reverse();
+    return row?.selected;
   }
 
   newAttempt({ id, requestId, periodId, stage, modelId }, subject, limits) {

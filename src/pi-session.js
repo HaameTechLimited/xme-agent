@@ -1,7 +1,5 @@
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
-const maxSnapshotBytes = 512 * 1024;
-
 function appendRestrictedTurn(manager, model) {
   manager.appendMessage({ role: "user", content: "上一轮是一次受限查询。", timestamp: 0 });
   manager.appendMessage({
@@ -14,41 +12,10 @@ function appendRestrictedTurn(manager, model) {
 }
 
 function snapshot(manager) {
-  const header = manager.getHeader();
-  const branch = manager.getBranch();
-  const compaction = branch.findLast(({ type }) => type === "compaction");
-  const firstKept = compaction ? branch.findIndex(({ id }) => id === compaction.firstKeptEntryId) : 0;
-  const active = branch.slice(firstKept < 0 ? branch.indexOf(compaction) : firstKept);
-  const byteLength = (entry) => Buffer.byteLength(JSON.stringify(entry)) + 1;
-  let remaining = maxSnapshotBytes - 2 - byteLength(header);
-
-  // Pi discards summarized history in the projection but keeps the original entries in its tree.
-  // Reserve space for the latest summary, then keep recent complete turns if the tail exceeds the byte budget.
-  const keepSummary = compaction && byteLength(compaction) <= remaining;
-  if (keepSummary) remaining -= byteLength(compaction);
-  let first = 0;
-  let recentTurn = active.length;
-  for (let index = active.length - 1; index >= 0; index--) {
-    const entry = active[index];
-    if (entry === compaction) continue;
-    remaining -= byteLength(entry);
-    if (remaining < 0) {
-      first = recentTurn;
-      break;
-    }
-    if (entry.type === "message" && entry.message.role === "user") recentTurn = index;
-  }
-  const retained = active.slice(first);
-  if (compaction) {
-    const summaryIndex = retained.indexOf(compaction);
-    if (summaryIndex === -1 && keepSummary) {
-      retained.unshift({ ...compaction, firstKeptEntryId: compaction.id });
-    } else if (summaryIndex !== -1) {
-      if (!keepSummary) retained.splice(summaryIndex, 1);
-      else if (first > 0) retained[summaryIndex] = { ...compaction, firstKeptEntryId: retained[0].id };
-    }
-  }
-  return [header, ...retained.map((entry, index) => ({ ...entry, parentId: retained[index - 1]?.id ?? null }))];
+  // Pi 会将摘要排到有效上下文的开头。持久化时保留原分支顺序，重连被压缩的父节点。
+  const active = new Set(manager.buildContextEntries());
+  const entries = manager.getBranch().filter((entry) => active.has(entry));
+  return [manager.getHeader(), ...entries.map((entry, i) => ({ ...entry, parentId: entries[i - 1]?.id ?? null }))];
 }
 
 export async function openPiSession({ modelRun, modelRuntime, entries, systemPrompt, tools, prepareReasoning, restricted }) {
@@ -57,7 +24,8 @@ export async function openPiSession({ modelRun, modelRuntime, entries, systemPro
   const safeBase = snapshot(sessionManager);
 
   const settingsManager = SettingsManager.inMemory({
-    compaction: { enabled: true, reserveTokens: 4096, keepRecentTokens: 8192 },
+    // 32K 窗口需给 Pi 默认保留的 20K 近期上下文留足空间。
+    compaction: { reserveTokens: 4096 },
     retry: { enabled: false, provider: { maxRetries: 0 } },
     cacheWarming: "off",
   });

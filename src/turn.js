@@ -3,6 +3,7 @@ import { openPiSession } from "./pi-session.js";
 import { addKnowledge, answerPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
+import { failureFields, log } from "./logging.js";
 
 async function generate({ question, entries, modelRun, router, config, signal, onDelta, tools, knowledge, saveCheckpoint }) {
   const pi = await openPiSession({
@@ -55,8 +56,8 @@ async function generate({ question, entries, modelRun, router, config, signal, o
 }
 
 export function createTurnService({ store, upstreams, router }) {
-  function verifyStored(subject, result, signal) {
-    return upstreams.authorizeDelivery(subject, result?.references ?? [], signal);
+  function verifyStored(subject, result, signal, checks) {
+    return upstreams.authorizeDelivery(subject, result?.references ?? [], signal, checks);
   }
 
   return {
@@ -67,34 +68,34 @@ export function createTurnService({ store, upstreams, router }) {
         return { replay: previous };
       }
       const config = await upstreams.settings(subject, signal);
-      const periodId = await upstreams.credit(signal);
+      log.debug({ event: "runtime.loaded", knowledge_enabled: config.tenant.knowledgeEnabled }, "Runtime loaded");
+      log.info({ event: "credit.checked", available: true }, "Credit available");
       signal.throwIfAborted();
       const turn = await store.begin(subject, input);
       if (turn.status !== "running") {
         await verifyStored(subject, turn.result, signal);
         return { replay: turn };
       }
-      return { turn, config, periodId };
+      return { turn, config };
     },
 
-    async run(subject, { turn, config, periodId }, signal, onDelta) {
+    async run(subject, { turn, config }, signal, onDelta) {
       let emitted = "";
       let status = "completed";
       let result;
       let checkpoint;
       try {
         const question = turn.question;
-        const modelRun = createModelRun({ turn, subject, periodId, settings: config, signal, store, upstreams, router });
+        const modelRun = createModelRun({ turn, subject, periodId: config.periodId, settings: config, signal, store, upstreams, router });
         const allowed = await modelRun.guard(question);
         signal.throwIfAborted();
         if (!allowed) {
           status = "blocked";
           result = { text: "这条请求无法处理，请换个问题。" };
         } else {
-          const history = await store.history(subject, turn.conversationId);
-          const previous = history.findLast((item) => item.status === "completed" && item.result?.selected)?.result.selected;
           const fetchTool = (name, args, scopedSignal) => upstreams.clientTool(subject, name, args, scopedSignal);
           const tools = createTurnTools({ question, config, fetchTool, signal });
+          const previous = tools.needsPrevious ? await store.latestSelection(subject, turn.conversationId) : undefined;
           result = await tools.directReply(previous);
           if (!result) {
             const [entries, knowledge] = await Promise.all([
@@ -115,6 +116,9 @@ export function createTurnService({ store, upstreams, router }) {
           await verifyStored(subject, result, signal);
         }
       } catch (error) {
+        if (!(error instanceof RequestError) && !signal.aborted) {
+          log.error({ event: "turn.failed", ...failureFields(error) }, "Unexpected turn failure");
+        }
         status = emitted || signal.aborted ? "interrupted" : "failed";
         result = { text: emitted, code: signal.aborted ? "request_interrupted" : errorCode(error) };
       }
@@ -127,11 +131,13 @@ export function createTurnService({ store, upstreams, router }) {
       return { ...turn, status, result: reply, streamed };
     },
 
-    async history(subject, conversationId, signal) {
-      const history = await store.history(subject, conversationId);
+    async history(subject, conversationId, signal, before) {
+      const history = await store.history(subject, conversationId, before);
+      // 只在本次读取内共享相同的 CRM 查询，重新打开历史时重新验证权限。
+      const checks = new Map();
       for (const item of history) {
         try {
-          await verifyStored(subject, item.result, signal);
+          await verifyStored(subject, item.result, signal, checks);
         } catch (error) {
           if (!(error instanceof RequestError) || error.status !== 403) throw error;
           item.result = { code: error.code };

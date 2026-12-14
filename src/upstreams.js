@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { RequestError } from "./errors.js";
 import { isClientTool, resultIds } from "./tools.js";
+import { log, traceId } from "./logging.js";
 
 const text = (value) => typeof value === "string";
 const amount = (value) => text(value) && /^-?\d{1,20}(?:\.\d{1,18})?$/.test(value);
@@ -8,13 +10,16 @@ const toolNames = (value) => value === undefined || (Array.isArray(value) && val
 const policyText = (value) => text(value) && value.length <= 16000;
 const limit = (value) => Number.isSafeInteger(value) && value > 0 && value <= 1000000;
 
-function createApi(baseUrl, token, errorCode, saasTenantCode) {
+function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
   const base = new URL(baseUrl);
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error("Invalid adapter URL");
   }
   return async (path, { method = "GET", subject, body, signal, idempotencyKey, expectedStatus } = {}) => {
     const headers = { Accept: "application/json", Authorization: `Bearer ${token}` };
+    if (tenantProof) headers["X-XME-Tenant-Proof"] = tenantProof;
+    const trace = traceId();
+    if (trace) headers["X-Trace-Id"] = trace;
     if (subject) {
       headers["X-Tenant-Code"] = saasTenantCode;
       headers["X-Customer-Id"] = subject.customerId;
@@ -22,6 +27,8 @@ function createApi(baseUrl, token, errorCode, saasTenantCode) {
     if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const deadline = AbortSignal.timeout(4000);
+    const start = performance.now();
+    let status;
     try {
       const response = await fetch(new URL(path, base), {
         method,
@@ -30,10 +37,17 @@ function createApi(baseUrl, token, errorCode, saasTenantCode) {
         redirect: "error",
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       });
+      status = response.status;
       if (response.status === 403 && subject) throw new RequestError(403, "crm_access_denied");
       if (!response.ok || (expectedStatus && response.status !== expectedStatus)) throw new RequestError(503, errorCode);
       return response.status === 204 ? undefined : await response.json();
     } catch (error) {
+      const fields = { event: "upstream.failed", upstream: subject ? "crm-client" : "rrh-saas-admin",
+        operation: path.split("?")[0].split("/").at(-1), http_status: status,
+        error_code: error instanceof RequestError ? error.code : errorCode,
+        duration_ms: Math.round(performance.now() - start), timeout: deadline.aborted };
+      if (signal?.aborted || status === 403) log.warn(fields, "Upstream request stopped");
+      else log.error(fields, "Upstream request failed");
       if (error instanceof RequestError) throw error;
       if (signal?.aborted) throw signal.reason;
       throw new RequestError(503, errorCode);
@@ -43,7 +57,8 @@ function createApi(baseUrl, token, errorCode, saasTenantCode) {
 
 export function createUpstreams(config) {
   const crm = createApi(config.crmUrl, config.crmToken, "crm_unavailable", config.saasTenantCode);
-  const saas = createApi(config.saasUrl, config.saasToken, "saas_unavailable");
+  const proof = createHash("sha256").update("xme-saas-v1:" + config.crmToken).digest("hex");
+  const saas = createApi(config.saasUrl, config.saasToken, "saas_unavailable", undefined, proof);
   const tenantPath = `/internal/xme/tenants/${encodeURIComponent(config.saasTenantCode)}`;
 
   async function crmAccess(subject, signal) {
@@ -54,9 +69,13 @@ export function createUpstreams(config) {
     return value;
   }
 
-  function clientTool(subject, tool, parameters, signal) {
+  async function clientTool(subject, tool, parameters, signal, verification = false) {
     if (!isClientTool(tool)) throw new RequestError(403, "crm_access_denied");
-    return crm(`/internal/mcp/tools/${tool}?${new URLSearchParams(parameters)}`, { subject, signal });
+    const start = performance.now();
+    const data = await crm(`/internal/mcp/tools/${tool}?${new URLSearchParams(parameters)}`, { subject, signal });
+    log.info({ event: "tool.completed", tool, verification, duration_ms: Math.round(performance.now() - start) },
+      "CRM tool completed");
+    return data;
   }
 
   return {
@@ -79,7 +98,16 @@ export function createUpstreams(config) {
           || !limit(platform.limits?.perMinute) || !limit(platform.limits?.perDay)) {
         throw new RequestError(503, "saas_unavailable");
       }
+      const credit = platform.credit;
+      if (!amount(credit?.available) || !text(credit.periodId) || !credit.periodId || credit.periodId.length > 128) {
+        throw new RequestError(503, "saas_unavailable");
+      }
+      if (credit.available.startsWith("-") || !/[1-9]/.test(credit.available)) {
+        log.warn({ event: "credit.checked", available: false }, "Credit exhausted");
+        throw new RequestError(409, "credit_exhausted");
+      }
       return {
+        periodId: credit.periodId,
         guardModel: platform.guardModel,
         reasoningModel: platform.reasoningModel,
         platform: {
@@ -96,6 +124,7 @@ export function createUpstreams(config) {
     },
 
     async searchKnowledge(subject, question, signal) {
+      const start = performance.now();
       const maxPassages = 5;
       const result = await crm("/internal/xme/knowledge/search", {
         method: "POST", subject, body: { query: question, limit: maxPassages }, signal,
@@ -109,20 +138,11 @@ export function createUpstreams(config) {
           && text(item.title) && text(item.excerpt) && item.excerpt.trim())) {
         throw new RequestError(503, "knowledge_unavailable");
       }
+      log.info({ event: "knowledge.searched", hits: passages.length, duration_ms: Math.round(performance.now() - start) },
+        "Knowledge search completed");
       return passages.map(({ ref, title, excerpt }) => ({
         ref, title: title.slice(0, 200), excerpt: excerpt.slice(0, 1200),
       }));
-    },
-
-    async credit(signal) {
-      const value = await saas(tenantPath + "/credit", { signal });
-      if (!value || !amount(value.available) || !text(value.periodId) || !value.periodId || value.periodId.length > 128) {
-        throw new RequestError(503, "saas_unavailable");
-      }
-      if (value.available.startsWith("-") || !/[1-9]/.test(value.available)) {
-        throw new RequestError(409, "credit_exhausted");
-      }
-      return value.periodId;
     },
 
     usage(event) {
@@ -147,12 +167,19 @@ export function createUpstreams(config) {
       });
     },
 
-    async authorizeDelivery(subject, references, signal) {
+    async authorizeDelivery(subject, references, signal, checks = new Map()) {
       if (references.length === 0) return;
-      const access = await crmAccess(subject, signal);
+      if (!checks.has("access")) checks.set("access", crmAccess(subject, signal));
+      const access = await checks.get("access");
       if (!access.enabled) throw new RequestError(403, "agent_disabled");
       for (const { tool, parameters, ids } of references) {
-        const visible = new Set(resultIds(await clientTool(subject, tool, parameters, signal)));
+        const query = new URLSearchParams(parameters);
+        query.sort();
+        const key = `${tool}?${query}`;
+        if (!checks.has(key)) {
+          checks.set(key, clientTool(subject, tool, parameters, signal, true).then((data) => new Set(resultIds(data))));
+        }
+        const visible = await checks.get(key);
         if (ids.some((id) => !visible.has(id))) {
           throw new RequestError(403, "account_access_denied");
         }

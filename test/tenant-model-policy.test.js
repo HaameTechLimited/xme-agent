@@ -18,6 +18,7 @@ test("internal calls use the credentials and string tenant code loaded from sys_
     assert.equal(url.pathname, "/internal/mcp/tools/get_wallets");
     assert.equal(headers.Authorization, `Bearer ${crmToken}`);
     assert.equal(headers["X-Tenant-Code"], "0018");
+    assert.equal(headers["X-XME-Tenant-Proof"], undefined);
     return Response.json([]);
   });
   await createUpstreams({ ...config, crmUrl: "http://crm.test", saasUrl: "http://saas.test" })
@@ -31,13 +32,14 @@ test("runtime uses the SaaS tenant fallback prompt only when CRM has no tenant p
     enabled: true, version: "p1", systemPrompt: "platform instructions", guardRules: "Only output ALLOW or BLOCK.",
     guardModel: "owner/guard", reasoningModel: "owner/primary", reasoningModels: ["owner/backup"],
     reasoningTemperature: 0.4, reasoningMaxTokens: 640, tenantPrompt: "SaaS fallback",
-    limits: { perMinute: 3, perDay: 5 },
+    limits: { perMinute: 3, perDay: 5 }, credit: { available: "0.001", periodId: "p" },
   };
   t.mock.method(globalThis, "fetch", async (url) => Response.json(
     url.hostname === "crm.test" ? { enabled: true, version: "c1", systemPrompt: crmPrompt, tone: crmTone } : runtime
   ));
   const adapters = createUpstreams({ crmUrl: "http://crm.test", saasUrl: "http://saas.test", saasTenantCode: "0001" });
   const first = await adapters.settings({ customerId: "customer" });
+  assert.equal(first.periodId, "p");
   assert.equal(first.tenant.systemPrompt, "SaaS fallback");
   assert.match(answerPrompt(first), /platform instructions[\s\S]*SaaS fallback/);
   assert.match(answerPrompt(first), /先给结论，只补充必要说明/);
@@ -103,22 +105,21 @@ test("guard receives only the SaaS system prompt and each newly submitted questi
       existing: async (_, request) => finished.get(request.clientMessageId),
       begin: async (_, request) => ({ id: request.clientMessageId, question: request.message,
         conversationId: request.conversationId, status: "running" }),
-      history: async () => [{ status: "completed", result: {
-        selected: { kind: "trading", id: "balance-account", suffix: "2048", currency: "USD" },
-      } }],
+      history: async () => [],
+      latestSelection: async () => ({ kind: "trading", id: "balance-account" }),
       newAttempt: async () => {}, recordGeneration: async () => {}, recordReceipt: async () => {},
       finish: async (turn, status, result) => { finished.set(turn.id, { ...turn, status, result }); return true; },
     },
     upstreams: {
       settings: async () => ({
-        guardModel: "owner/guard", reasoningModel: "owner/answer",
+        guardModel: "owner/guard", reasoningModel: "owner/answer", periodId: "period",
         platform: { version: "p1", guardRules, systemPrompt: "平台回答提示词" },
         tenant: { version: "c1", guardRules: "CRM 守卫规则", systemPrompt: "租户回答提示词", tone: "CONCISE" },
       }),
-      credit: async () => "period",
-      clientTool: async (_, name) => {
+      clientTool: async (_, name, args) => {
         assert.equal(name, "get_trading_accounts");
-        return [{ id: "balance-account", account: "11112048", currency: "USD", balance: "1250.00" }];
+        const account = { accountRef: "balance-account", account: "***2048" };
+        return args.accountRef ? { ...account, currency: "USD", balance: "1250.00" } : [account];
       },
       authorizeDelivery: async () => {},
     },
@@ -138,4 +139,32 @@ test("guard receives only the SaaS system prompt and each newly submitted questi
     ["owner/guard", [{ role: "system", content: guardRules }, { role: "user", content: input.message }]],
     ["owner/guard", [{ role: "system", content: guardRules }, { role: "user", content: followUp.message }]],
   ]);
+});
+
+test("SaaS receives the same tenant proof as CRM and no CRM service secret", async (t) => {
+  const crmToken = "x".repeat(32);
+  const api = createUpstreams({ crmUrl: "http://crm.test", saasUrl: "http://saas.test",
+    saasTenantCode: "0017", saasToken: "service", crmToken });
+  const paths = [];
+  let credit = { available: "0.000000000000000001", periodId: "p" };
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    paths.push(url.pathname);
+    if (url.hostname === "crm.test") return Response.json({ enabled: true, systemPrompt: "", version: "c" });
+    assert.equal(url.pathname, "/internal/xme/tenants/0017/runtime");
+    assert.equal(headers["X-XME-Tenant-Proof"], "cab50486f30ed75d82e74bf135aa3f0895fda69d2178bf5af77ba6298027a7ad");
+    assert.equal(headers.Authorization, "Bearer service");
+    assert(!JSON.stringify(headers).includes(crmToken));
+    return Response.json({ enabled: true, version: "p1", guardModel: "owner/guard", reasoningModel: "owner/answer",
+      systemPrompt: "", guardRules: "ALLOW/BLOCK", limits: { perMinute: 3, perDay: 5 }, credit });
+  });
+  const subject = { customerId: "customer" };
+  assert.equal((await api.settings(subject)).periodId, "p");
+  assert.deepEqual(paths.sort(), ["/internal/xme/access", "/internal/xme/tenants/0017/runtime"]);
+  for (const available of ["0", "0.00", "-0.1"]) {
+    credit = { available, periodId: "p" };
+    await assert.rejects(api.settings(subject), { status: 409, code: "credit_exhausted" });
+  }
+  for (credit of [undefined, {}, { available: "1" }, { available: 1, periodId: "p" }]) {
+    await assert.rejects(api.settings(subject), { status: 503, code: "saas_unavailable" });
+  }
 });

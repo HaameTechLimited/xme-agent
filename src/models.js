@@ -3,6 +3,7 @@ import { createAssistantMessageEventStream, InMemoryCredentialStore, normalizeCo
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { RequestError } from "./errors.js";
+import { failureFields, log, withTrace } from "./logging.js";
 
 const noCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 const textOf = (message) => message?.content.filter(({ type }) => type === "text").map(({ text }) => text).join("") ?? "";
@@ -81,10 +82,11 @@ function failedMessage(model, code, signal) {
 async function settle(store, upstreams, charge) {
   await upstreams.charge(charge);
   await store.charged(charge.id);
+  log.info({ event: "credit.charged", request_id: charge.requestId, attempt_id: charge.id,
+    stage: charge.stage }, "Credit charge confirmed");
 }
 
 export function createModelRun({ turn, subject, periodId, settings, signal, store, upstreams, router }) {
-  let remaining = 7;
   let accountingFailure;
   let requestFailure;
   const guardModel = router.model(settings.guardModel);
@@ -93,23 +95,17 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
   async function attempt(model, context, stage, onEvent, callSignal = signal, maxTokens) {
     callSignal.throwIfAborted();
     if (accountingFailure) throw accountingFailure;
-    const countsTowardLimit = stage !== "guard";
-    if (countsTowardLimit && remaining <= 0) throw new RequestError(422, "model_call_limit");
-    if (countsTowardLimit) remaining--;
     const info = { id: randomUUID(), requestId: turn.id, periodId, stage, modelId: model.id };
-    try {
-      await store.newAttempt(info, subject, settings.limits);
-    } catch (error) {
-      if (countsTowardLimit) remaining++;
-      throw error;
-    }
+    await store.newAttempt(info, subject, settings.limits);
     let generationId = null;
     let counts = { inputTokens: null, outputTokens: null };
     function captureGeneration(id) {
       if (generationId || typeof id !== "string" || !id || id.length > 200) return;
       generationId = id;
       // Save early for recovery. The final receipt also carries the ID if this write fails.
-      void store.recordGeneration(info.id, id).catch(() => console.warn("xme_agent_generation_write_delayed", info.id));
+      void store.recordGeneration(info.id, id).catch((error) => {
+        log.warn({ event: "generation.delayed", attempt_id: info.id, ...failureFields(error) }, "Generation write delayed");
+      });
     }
     const timeout = AbortSignal.timeout(stage === "guard" ? 12_000 : 20_000);
     const providerSignal = AbortSignal.any([callSignal, timeout]);
@@ -152,11 +148,22 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
       generationId, ...counts,
       amountUsd: usage?.cost.totalFromProvider === true && validCost(usage.cost.total) ? decimalCost(usage.cost.total) : null,
     };
+    const fields = { stage, attempt_id: info.id, model: model.id, duration_ms: latencyMs, status: receipt.outcome };
+    if (receipt.outcome !== "completed") {
+      const guard = stage === "guard";
+      log.error({ ...fields, event: guard ? "guard.failed" : "model.failed", timeout: timeout.aborted,
+        error_code: requestError?.code ?? (guard ? "guard_unavailable" : "model_unavailable") }, "Model call failed");
+    } else if (stage === "guard") {
+      log.info({ ...fields, event: "guard.completed", verdict: textOf(message).trim() }, "Guard decision");
+    } else {
+      log.info({ ...fields, event: "model.completed" }, "Model call completed");
+    }
     try {
       await store.recordReceipt(info.id, receipt);
       if (receipt.amountUsd !== null) await settle(store, upstreams, { ...info, ...receipt, generationId });
     } catch (error) {
       accountingFailure = error;
+      log.error({ event: "accounting.failed", attempt_id: info.id, ...failureFields(error) }, "Model settlement failed");
       throw error;
     }
     if (requestError) throw requestError;
@@ -212,16 +219,18 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
 
 export async function reconcileAttempts({ store, upstreams, router, reportError }) {
   for (const attempt of await store.pendingAttempts()) {
-    try {
-      if (attempt.amountUsd === null) {
-        const receipt = await router.generation(attempt.generationId);
-        await store.recordReceipt(attempt.id, receipt);
-        Object.assign(attempt, receipt);
+    await withTrace(null, async () => {
+      try {
+        if (attempt.amountUsd === null) {
+          const receipt = await router.generation(attempt.generationId);
+          await store.recordReceipt(attempt.id, receipt);
+          Object.assign(attempt, receipt);
+        }
+        await settle(store, upstreams, attempt);
+      } catch (error) {
+        reportError(attempt.id, error);
       }
-      await settle(store, upstreams, attempt);
-    } catch {
-      reportError(attempt.id);
-    }
+    }, { request_id: attempt.requestId, attempt_id: attempt.id });
   }
 }
 
