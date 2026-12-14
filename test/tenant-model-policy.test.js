@@ -85,14 +85,16 @@ test("a failed reasoning request does not switch models or send tenant tuning", 
 
 test("guard receives only the SaaS system prompt and each newly submitted question", async (t) => {
   const calls = [];
+  const replies = ["ALLOW", "请确认要查询的账户。", "BLOCK"];
   t.mock.method(globalThis, "fetch", async (url, options) => {
-    calls.push(JSON.parse(options.body));
+    const body = JSON.parse(options.body);
+    calls.push(body);
     const chunk = (delta, finish) => `data: ${JSON.stringify({
-      id: "guard-result", model: "owner/guard", object: "chat.completion.chunk",
+      id: "model-result", model: body.model, object: "chat.completion.chunk",
       choices: [{ index: 0, delta, finish_reason: finish }],
     })}\n\n`;
-    const verdict = calls.length === 1 ? "ALLOW" : "BLOCK";
-    return new Response(chunk({ role: "assistant", content: verdict }, null) + chunk({}, "stop") + "data: [DONE]\n\n",
+    const content = replies.shift();
+    return new Response(chunk({ role: "assistant", content }, null) + chunk({}, "stop") + "data: [DONE]\n\n",
       { headers: { "Content-Type": "text/event-stream" } });
   });
   const guardRules = "只做安全判断。只返回 ALLOW 或 BLOCK。";
@@ -106,7 +108,7 @@ test("guard receives only the SaaS system prompt and each newly submitted questi
       begin: async (_, request) => ({ id: request.clientMessageId, question: request.message,
         conversationId: request.conversationId, status: "running" }),
       history: async () => ({ items: [] }),
-      latestSelection: async () => ({ kind: "trading", id: "balance-account" }),
+      piSession: async () => undefined,
       newAttempt: async () => {}, recordGeneration: async () => {}, recordReceipt: async () => {},
       finish: async (turn, status, result) => { finished.set(turn.id, { ...turn, status, result }); return true; },
     },
@@ -116,28 +118,24 @@ test("guard receives only the SaaS system prompt and each newly submitted questi
         platform: { version: "p1", guardRules, systemPrompt: "平台回答提示词" },
         tenant: { version: "c1", guardRules: "CRM 守卫规则", systemPrompt: "租户回答提示词", tone: "CONCISE" },
       }),
-      clientTool: async (_, name, args) => {
-        assert.equal(name, "get_trading_accounts");
-        const account = { accountRef: "balance-account", account: "***2048" };
-        return args.accountRef ? { ...account, currency: "USD", balance: "1250.00" } : [account];
-      },
+      clientTool: async () => assert.fail("unexpected CRM lookup"),
       authorizeDelivery: async () => {},
     },
   });
   const signal = new AbortController().signal;
   const first = await turns.run(subject, await turns.start(subject, input, signal), signal, () => {});
   assert.equal(first.status, "completed");
-  assert.match(first.result.text, /USD 1250\.00/);
+  assert.equal(first.result.text, "请确认要查询的账户。");
   assert.equal((await turns.start(subject, input, signal)).replay.status, "completed");
   const followUp = { ...input, clientMessageId: "follow-up", message: "怎么打开帮助中心？" };
   const second = await turns.run(subject, await turns.start(subject, followUp, signal), signal, () => {});
   assert.equal(second.status, "blocked");
   assert.equal((await turns.start(subject, followUp, signal)).replay.status, "blocked");
   await turns.history(subject, input.conversationId, signal);
-  assert.equal(calls.length, 2);
-  assert.deepEqual(calls.map(({ model, messages }) => [model, messages]), [
-    ["owner/guard", [{ role: "system", content: guardRules }, { role: "user", content: input.message }]],
-    ["owner/guard", [{ role: "system", content: guardRules }, { role: "user", content: followUp.message }]],
+  assert.deepEqual(calls.map(({ model }) => model), ["owner/guard", "owner/answer", "owner/guard"]);
+  assert.deepEqual([calls[0].messages, calls[2].messages], [
+    [{ role: "system", content: guardRules }, { role: "user", content: input.message }],
+    [{ role: "system", content: guardRules }, { role: "user", content: followUp.message }],
   ]);
 });
 

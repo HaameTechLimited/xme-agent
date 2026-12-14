@@ -94,24 +94,20 @@ export function createTurnService({ store, upstreams, router }) {
           result = { text: "这条请求无法处理，请换个问题。" };
         } else {
           const fetchTool = (name, args, scopedSignal) => upstreams.clientTool(subject, name, args, scopedSignal);
-          const tools = createTurnTools({ question, config, fetchTool, signal });
-          const previous = tools.needsPrevious ? await store.latestSelection(subject, turn.conversationId) : undefined;
-          result = await tools.directReply(previous);
-          if (!result) {
-            const [entries, knowledge] = await Promise.all([
-              store.piSession(turn.conversationId),
-              config.tenant.knowledgeEnabled ? upstreams.searchKnowledge(subject, question, signal) : [],
-            ]);
-            result = await generate({
-              question, modelRun, router, config, signal, entries, tools, knowledge,
-              saveCheckpoint: (entries) => { checkpoint = entries; },
-              onDelta(delta) {
-                if (signal.aborted) return;
-                emitted += delta;
-                onDelta(delta);
-              },
-            });
-          }
+          const tools = createTurnTools({ config, fetchTool, signal });
+          const [entries, knowledge] = await Promise.all([
+            store.piSession(turn.conversationId),
+            config.tenant.knowledgeEnabled ? upstreams.searchKnowledge(subject, question, signal) : [],
+          ]);
+          result = await generate({
+            question, modelRun, router, config, signal, entries, tools, knowledge,
+            saveCheckpoint: (entries) => { checkpoint = entries; },
+            onDelta(delta) {
+              if (signal.aborted) return;
+              emitted += delta;
+              onDelta(delta);
+            },
+          });
           signal.throwIfAborted();
           await verifyStored(subject, result, signal);
         }
