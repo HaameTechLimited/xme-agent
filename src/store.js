@@ -2,13 +2,24 @@ import { randomUUID } from "node:crypto";
 import { RequestError } from "./errors.js";
 
 const turnFields = "request_id AS id, conversation_id AS conversationId, question, status, response_payload AS result";
-const recentTurns = (before) => `
+const conversationPageSize = 20;
+const historyPageSize = 10;
+const selectionWindow = 100;
+
+// 时间相同的记录按主键续查，展开范围条件让 MySQL 使用索引中的主键后缀。
+const recentTurns = (before, limit) => `
   FROM xme_agent_turn t JOIN xme_agent_conversation c USING (conversation_id, customer_id)
+  ${before ? `JOIN xme_agent_turn anchor ON anchor.request_id = ?
+    AND anchor.conversation_id = t.conversation_id AND anchor.customer_id = t.customer_id` : ""}
   WHERE t.conversation_id = ? AND t.customer_id = ?
-    ${before ? `AND (t.created_at, t.id) < (
-      SELECT created_at, id FROM xme_agent_turn WHERE request_id = ? AND conversation_id = ? AND customer_id = ?
-    )` : ""}
-  ORDER BY t.created_at DESC, t.id DESC LIMIT 100`;
+    ${before ? `AND (t.created_at < anchor.created_at OR (t.created_at = anchor.created_at AND t.id < anchor.id))` : ""}
+  ORDER BY t.created_at DESC, t.id DESC LIMIT ${limit}`;
+
+function page(items, size, cursor) {
+  const hasMore = items.length > size;
+  if (hasMore) items.pop();
+  return { items, hasMore, nextCursor: hasMore ? cursor(items.at(-1)) : null };
+}
 
 async function rows(db, sql, params = []) {
   const [result] = await db.execute(sql, params);
@@ -180,30 +191,44 @@ export class AgentStore {
     });
   }
 
-  list(subject) {
-    return rows(this.pool, `
-      SELECT conversation_id AS id, title FROM xme_agent_conversation WHERE customer_id = ?
-      ORDER BY updated_at DESC, id DESC LIMIT 100
-    `, [subject.customerId]);
+  async list(subject, before) {
+    const params = before ? [before.id, subject.customerId, before.time, before.time] : [subject.customerId];
+    const records = await rows(this.pool, `
+      SELECT c.conversation_id AS id, c.title, c.updated_at AS updatedAt
+      FROM xme_agent_conversation c
+      ${before ? `JOIN xme_agent_conversation anchor ON anchor.conversation_id = ?
+        AND anchor.customer_id = c.customer_id` : ""}
+      WHERE c.customer_id = ?
+      ${before ? `AND (c.updated_at < ? OR (c.updated_at = ? AND c.id < anchor.id))` : ""}
+      ORDER BY c.updated_at DESC, c.id DESC LIMIT ${conversationPageSize + 1}
+    `, params);
+    // 会话可能被再次更新，游标保留读取时的时间。
+    const result = page(records, conversationPageSize, row => `${row.updatedAt.getTime()}.${row.id}`);
+    result.items = result.items.map(({ id, title }) => ({ id, title }));
+    return result;
   }
 
   async history(subject, conversationId, before) {
     const params = [conversationId, subject.customerId];
-    if (before) params.push(before, conversationId, subject.customerId);
-    const history = await rows(this.pool, `SELECT ${turnFields} ${recentTurns(before)}`, params);
-    if (history.length) return history.reverse();
-    // 仅当没有轮次时区分空会话和无权访问。直接 LEFT JOIN 会使长会话先全量排序。
-    const [owner] = await rows(this.pool,
-      "SELECT 1 FROM xme_agent_conversation WHERE conversation_id = ? AND customer_id = ?",
-      [conversationId, subject.customerId]);
-    if (!owner) throw new RequestError(404, "conversation_not_found");
-    return [];
+    if (before) params.unshift(before);
+    const records = await rows(this.pool, `
+      SELECT t.request_id AS id, t.question, t.status, t.response_payload AS result
+      ${recentTurns(before, historyPageSize + 1)}`, params);
+    if (!records.length) {
+      const [owner] = await rows(this.pool,
+        "SELECT 1 FROM xme_agent_conversation WHERE conversation_id = ? AND customer_id = ?",
+        [conversationId, subject.customerId]);
+      if (!owner) throw new RequestError(404, "conversation_not_found");
+    }
+    const result = page(records, historyPageSize, row => row.id);
+    result.items.reverse();
+    return result;
   }
 
   async latestSelection(subject, conversationId) {
     const [row] = await rows(this.pool, `
       SELECT selected FROM (
-        SELECT t.id, t.created_at, t.status, t.response_payload->'$.selected' AS selected ${recentTurns()}
+        SELECT t.id, t.created_at, t.status, t.response_payload->'$.selected' AS selected ${recentTurns(null, selectionWindow)}
       ) recent
       WHERE status = 'completed' AND selected IS NOT NULL
       ORDER BY created_at DESC, id DESC LIMIT 1

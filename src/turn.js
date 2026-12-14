@@ -135,7 +135,7 @@ export function createTurnService({ store, upstreams, router }) {
       const history = await store.history(subject, conversationId, before);
       // 只在本次读取内共享相同的 CRM 查询，重新打开历史时重新验证权限。
       const checks = new Map();
-      for (const item of history) {
+      for (const item of history.items) {
         try {
           await verifyStored(subject, item.result, signal, checks);
         } catch (error) {

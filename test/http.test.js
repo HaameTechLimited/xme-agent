@@ -335,11 +335,50 @@ integration("表结构符合租户库约定，带表情的会话文本可往返�
   assert.equal(frames.at(-1).event, "done");
   const { conversationId } = frames.at(-1).data;
   const conversations = await (await get("/internal/agent/conversations")).json();
-  assert.equal(conversations.find(({ id }) => id === conversationId).title, message);
+  assert.equal(conversations.items.find(({ id }) => id === conversationId).title, message);
   const history = await (await get(`/internal/agent/conversations/${conversationId}/messages`)).json();
-  assert.equal(history[0].text, message);
+  assert.equal(history.items[0].text, message);
 });
 
+integration("会话游标固定翻页边界，同秒记录、新消息和其他客户不影响下一页", async ({ get, pool }) => {
+  const path = "/internal/agent/conversations";
+  const ids = Array.from({ length: 40 }, () => randomUUID());
+  const empty = { items: [], hasMore: false, nextCursor: null };
+  assert.deepEqual(await (await get(path)).json(), empty);
+  await pool.query("INSERT INTO xme_agent_conversation (conversation_id, customer_id, title, updated_at) VALUES ?",
+    [ids.map((id, i) => [id, customer, String(i), "2026-01-01 00:00:00"])]);
+  const first = await (await get(path)).json();
+  assert.equal(first.hasMore, true);
+  assert.deepEqual(first.items.map(item => item.id), ids.slice(20).reverse());
+  assert.deepEqual(Object.keys(first.items[0]).sort(), ["id", "title"]);
+  await pool.execute("UPDATE xme_agent_conversation SET updated_at = '2026-02-01' WHERE conversation_id = ?", [ids[20]]);
+  const next = path + "?before=" + first.nextCursor;
+  const last = await (await get(next)).json();
+  assert.deepEqual(last.items.map(item => item.id), ids.slice(0, 20).reverse());
+  assert.equal(last.hasMore, false);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual(await (await get(next, { "X-Customer-Id": "another" })).json(), empty);
+  assert.equal((await get(path + "?before=bad")).status, 400);
+});
+
+integration("消息按轮次分页，首条消息的游标可取回上一整轮问答", async ({ get, pool }) => {
+  const id = randomUUID();
+  const requests = Array.from({ length: 11 }, () => randomUUID());
+  await pool.execute("INSERT INTO xme_agent_conversation (conversation_id, customer_id, title) VALUES (?, ?, 'test')",
+    [id, customer]);
+  await pool.query(`INSERT INTO xme_agent_turn
+    (request_id, conversation_id, customer_id, client_message_id, question, status, response_payload) VALUES ?`,
+    [requests.map((request, i) => [request, id, customer, randomUUID(), String(i), "completed", '{"text":"ok"}'])]);
+  const path = `/internal/agent/conversations/${id}/messages`;
+  const first = await (await get(path)).json();
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextCursor, requests[1]);
+  assert.deepEqual(first.items.map(m => m.requestId), requests.slice(1).flatMap(r => [r, r]));
+  const last = await (await get(path + "?before=" + first.nextCursor)).json();
+  assert.deepEqual(last.items.map(m => [m.requestId, m.role]), [[requests[0], "user"], [requests[0], "assistant"]]);
+  assert.equal(last.hasMore, false);
+  assert.equal(last.nextCursor, null);
+});
 
 integration("余额以流式文本交付，只结算守卫，重送和追问使用同一会话", async ({ chat, get, state, pool }) => {
   const input = question("我尾号 2048 的交易账户现在有多少余额？");
@@ -365,14 +404,16 @@ integration("余额以流式文本交付，只结算守卫，重送和追问使�
   assert(state.lookups.every((id) => id === customer));
   await pool.execute("UPDATE xme_agent_turn SET created_at = UTC_TIMESTAMP() WHERE conversation_id = ?", [conversationId]);
   const path = `/internal/agent/conversations/${conversationId}/messages`;
-  const history = await (await get(path)).json();
+  const { items: history, hasMore, nextCursor } = await (await get(path)).json();
+  assert.equal(hasMore, false);
+  assert.equal(nextCursor, null);
   assert.equal(history.length, 4);
   assert.equal(history[0].text, input.message);
   assert.equal(history[2].text, "这个账户现在有多少余额？");
   assert.equal(history[1].text, text);
   assert(history.every((message) => !Object.hasOwn(message, "card")));
-  assert.deepEqual(await (await get(path + "?before=" + history[2].requestId)).json(), history.slice(0, 2));
-  assert.deepEqual(await (await get(path + "?before=" + requestId)).json(), []);
+  assert.deepEqual((await (await get(path + "?before=" + history[2].requestId)).json()).items, history.slice(0, 2));
+  assert.deepEqual(await (await get(path + "?before=" + requestId)).json(), { items: [], hasMore: false, nextCursor: null });
   assert.equal((await get(path + "?before=bad")).status, 400);
   assert.equal((await get(path + "?before=" + requestId, { "X-Customer-Id": "other-customer" })).status, 404);
   assert.equal((await get(path, { "X-Customer-Id": "other-customer" })).status, 404);
@@ -792,7 +833,7 @@ integration("默认只注册 Client 八项工具，以当前客户执行并在�
   state.hideFlow = true;
   assert.equal((await chat(input)).status, 403);
   const history = await (await get(`/internal/agent/conversations/${conversationId}/messages`)).json();
-  assert.equal(history.at(-1).code, "account_access_denied");
+  assert.equal(history.items.at(-1).code, "account_access_denied");
 });
 
 integration("工具关闭时，余额概念问题仍走普通问答", async ({ chat, state }) => {

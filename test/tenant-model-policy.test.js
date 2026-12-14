@@ -105,7 +105,7 @@ test("guard receives only the SaaS system prompt and each newly submitted questi
       existing: async (_, request) => finished.get(request.clientMessageId),
       begin: async (_, request) => ({ id: request.clientMessageId, question: request.message,
         conversationId: request.conversationId, status: "running" }),
-      history: async () => [],
+      history: async () => ({ items: [] }),
       latestSelection: async () => ({ kind: "trading", id: "balance-account" }),
       newAttempt: async () => {}, recordGeneration: async () => {}, recordReceipt: async () => {},
       finish: async (turn, status, result) => { finished.set(turn.id, { ...turn, status, result }); return true; },

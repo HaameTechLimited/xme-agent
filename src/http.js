@@ -63,6 +63,15 @@ function sendTurn(response, turn) {
     ...(turn.status === "blocked" ? { message: text } : {}), ...(code ? { code } : {}) });
 }
 
+function conversationCursor(value) {
+  if (value === null) return null;
+  const [stamp, id, extra] = value.split(".");
+  if (!/^\d{1,13}$/.test(stamp) || !uuidPattern.test(id) || extra !== undefined) {
+    throw new RequestError(400, "invalid_cursor");
+  }
+  return { time: new Date(Number(stamp)), id: id.toLowerCase() };
+}
+
 function historyMessages(turns) {
   return turns.flatMap(({ id, status, question, result }) => [
     { requestId: id, role: "user", status, text: question },
@@ -127,7 +136,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
         return;
       }
       if (request.method === "GET" && path === namespace + "/conversations") {
-        json(response, 200, await store.list(subject));
+        json(response, 200, await store.list(subject, conversationCursor(searchParams.get("before"))));
         return;
       }
       const match = path.match(/^\/internal\/agent\/conversations\/([^/]+)\/messages$/);
@@ -135,7 +144,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
         const before = searchParams.get("before");
         if (before !== null && !uuidPattern.test(before)) throw new RequestError(400, "invalid_cursor");
         const page = await turns.history(subject, match[1].toLowerCase(), signal, before?.toLowerCase());
-        json(response, 200, historyMessages(page));
+        json(response, 200, { ...page, items: historyMessages(page.items) });
         return;
       }
       throw new RequestError(404, "not_found");
