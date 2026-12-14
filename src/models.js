@@ -3,7 +3,8 @@ import { createAssistantMessageEventStream, InMemoryCredentialStore, normalizeCo
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { RequestError } from "./errors.js";
-import { failureFields, log, withTrace } from "./logging.js";
+import { beginModel, failureFields, log, recordCharge, recordTokens, withTrace } from "./logging.js";
+import { isClientTool } from "./tools.js";
 
 const noCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 const textOf = (message) => message?.content.filter(({ type }) => type === "text").map(({ text }) => text).join("") ?? "";
@@ -34,7 +35,7 @@ export function createOpenRouter(baseUrl, apiKey) {
       };
     },
 
-    send(model, context, { stage, signal, maxTokens, captureGeneration, captureUsage }) {
+    send(model, context, { stage, signal, maxTokens, captureGeneration, captureUsage, captureResponse }) {
       return streamSimple(model, context, {
         apiKey, signal, maxTokens, maxRetries: 0, cacheRetention: "none",
         onPayload: (payload) => ({
@@ -42,6 +43,7 @@ export function createOpenRouter(baseUrl, apiKey) {
           reasoning: stage === "guard" ? { enabled: false } : { effort: "low" },
           provider: { ...payload.provider, allow_fallbacks: false },
         }),
+        onResponse: ({ status }) => captureResponse?.(status),
         onProviderStreamEvent: (chunk) => {
           if (chunk?.usage) captureUsage(chunk.usage);
           captureGeneration(chunk?.id);
@@ -79,11 +81,31 @@ function failedMessage(model, code, signal) {
   };
 }
 
+// Only emit known categories. SDK errors and provider-supplied labels may contain customer data.
+const finishReasons = new Set(["stop", "length", "tool_calls", "function_call", "toolUse", "content_filter",
+  "network_error", "aborted", "error"]);
+
+function failureReason(message, timedOut, httpStatus, guard) {
+  if (timedOut || httpStatus === 408 || httpStatus === 504) return "provider_timeout";
+  if (message.stopReason === "aborted") return "request_aborted";
+  if (httpStatus === 429) return "provider_rate_limited";
+  if (httpStatus === 401 || httpStatus === 403) return "provider_auth_failed";
+  if (message.stopReason === "length" || message.rawStopReason === "length") return "output_truncated";
+  if (message.rawStopReason === "content_filter") return "provider_content_filter";
+  if (message.rawStopReason === "network_error" ||
+      /\b(ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|fetch failed|connection error)\b/i.test(message.errorMessage ?? "")) {
+    return "network_error";
+  }
+  if (message.stopReason === "error" || httpStatus >= 400) return "provider_error";
+  return guard && textOf(message).trim() ? "invalid_verdict" : "empty_response";
+}
+
 async function settle(store, upstreams, charge) {
   await upstreams.charge(charge);
   await store.charged(charge.id);
+  recordCharge(charge.amountUsd);
   log.info({ event: "credit.charged", request_id: charge.requestId, attempt_id: charge.id,
-    stage: charge.stage }, "Credit charge confirmed");
+    stage: charge.stage, amount_usd: charge.amountUsd }, "Credit charge confirmed");
 }
 
 export function createModelRun({ turn, subject, periodId, settings, signal, store, upstreams, router }) {
@@ -96,7 +118,21 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     callSignal.throwIfAborted();
     if (accountingFailure) throw accountingFailure;
     const info = { id: randomUUID(), requestId: turn.id, periodId, stage, modelId: model.id };
-    await store.newAttempt(info, subject, settings.limits);
+    try {
+      await store.newAttempt(info, subject, settings.limits);
+    } catch (error) {
+      const level = error instanceof RequestError && error.status === 429 ? "warn" : "error";
+      log[level]({ event: "model.rejected", stage, model: model.id, ...failureFields(error) }, "Model call not started");
+      throw error;
+    }
+    const guard = stage === "guard";
+    const contextMessages = context.messages.filter(({ role }) => role !== "system").length;
+    const attemptFields = { stage, attempt_id: info.id, model: model.id, round: beginModel(stage),
+      context_messages: contextMessages, history_messages: guard ? Math.max(0, contextMessages - 1) : undefined,
+      max_output_tokens: maxTokens };
+    log.info({ ...attemptFields, event: guard ? "guard.started" : "model.started",
+      available_tools: context.tools?.length ?? 0 }, "Model call started");
+    let httpStatus;
     let generationId = null;
     let counts = { inputTokens: null, outputTokens: null };
     function captureGeneration(id) {
@@ -118,6 +154,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
         signal: providerSignal,
         maxTokens,
         captureGeneration,
+        captureResponse(status) { httpStatus = status; },
         captureUsage(usage) {
           counts = {
             inputTokens: tokenCount(usage.prompt_tokens) ?? counts.inputTokens,
@@ -148,22 +185,32 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
       generationId, ...counts,
       amountUsd: usage?.cost.totalFromProvider === true && validCost(usage.cost.total) ? decimalCost(usage.cost.total) : null,
     };
-    const fields = { stage, attempt_id: info.id, model: model.id, duration_ms: latencyMs, status: receipt.outcome };
+    recordTokens(counts);
+    const finish = message.rawStopReason ?? message.stopReason;
+    const fields = { ...attemptFields, duration_ms: latencyMs, status: receipt.outcome, http_status: httpStatus,
+      finish_reason: finishReasons.has(finish) ? finish : "unknown",
+      input_tokens: counts.inputTokens, output_tokens: counts.outputTokens, reasoning_tokens: counts.reasoningTokens,
+      cache_read_tokens: counts.cacheReadTokens, cache_write_tokens: counts.cacheWriteTokens, amount_usd: receipt.amountUsd };
     if (receipt.outcome !== "completed") {
-      const guard = stage === "guard";
-      log.error({ ...fields, event: guard ? "guard.failed" : "model.failed", timeout: timeout.aborted,
+      const reason = failureReason(message, timeout.aborted, httpStatus, guard);
+      const level = reason === "request_aborted" ? "warn" : "error";
+      log[level]({ ...fields, event: guard ? "guard.failed" : "model.failed", timeout: timeout.aborted,
+        failure_reason: reason,
         error_code: requestError?.code ?? (guard ? "guard_unavailable" : "model_unavailable") }, "Model call failed");
-    } else if (stage === "guard") {
+    } else if (guard) {
       log.info({ ...fields, event: "guard.completed", verdict: textOf(message).trim() }, "Guard decision");
     } else {
-      log.info({ ...fields, event: "model.completed" }, "Model call completed");
+      const selected = message.content.filter(({ type }) => type === "toolCall")
+        .map(({ name }) => isClientTool(name) ? name : "unknown");
+      const decision = stage === "compaction" ? "summary" : selected.length ? "tool_call" : "final_answer";
+      log.info({ ...fields, event: "model.completed", decision, selected_tools: selected }, "Model call completed");
     }
     try {
       await store.recordReceipt(info.id, receipt);
       if (receipt.amountUsd !== null) await settle(store, upstreams, { ...info, ...receipt, generationId });
     } catch (error) {
       accountingFailure = error;
-      log.error({ event: "accounting.failed", attempt_id: info.id, ...failureFields(error) }, "Model settlement failed");
+      log.error({ event: "accounting.failed", stage, attempt_id: info.id, ...failureFields(error) }, "Model settlement failed");
       throw error;
     }
     if (requestError) throw requestError;

@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import { test } from "node:test";
 import { createHttpServer } from "../src/http.js";
-import { configureLogging, log, traceId, withTrace } from "../src/logging.js";
+import { beginModel, configureLogging, log, traceId, traceSummary, withTrace } from "../src/logging.js";
 import { createLogstash } from "../src/logstash.js";
 import { createTurnService } from "../src/turn.js";
 import { createUpstreams } from "../src/upstreams.js";
@@ -28,10 +28,11 @@ test("stdout and TCP receive the same JSON lines with isolated async trace conte
   t.after(() => server.close());
   await Promise.all([trace, "malformed"].map((header, index) => withTrace(header, async () => {
     const id = traceId();
+    for (let n = 0; n <= index; n++) beginModel("reasoning");
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(traceId(), id);
     log.debug("hidden");
-    log.info({ event: "probe", index }, "ready");
+    log.info({ event: "probe", index, ...traceSummary() }, "ready");
   })));
   await close();
   assert.equal(received, lines.join(""));
@@ -43,6 +44,9 @@ test("stdout and TCP receive the same JSON lines with isolated async trace conte
   assert.equal(first.level, "INFO");
   assert.match(first["@timestamp"], /Z$/);
   assert.equal(first.trace_id, trace);
+  assert.deepEqual(lines.map((line) => JSON.parse(line).event_seq), [1, 1]);
+  assert.equal(first.reasoning_calls, 1);
+  assert.equal(second.reasoning_calls, 2);
   assert.match(second.trace_id, /^[a-f0-9]{32}$/);
   assert.notEqual(first.trace_id, second.trace_id);
   assert.equal(traceId(), undefined);
@@ -136,7 +140,7 @@ test("chat records BLOCK separately from invalid verdicts and redacts request an
 
 test("internal requests propagate the trace and exclude tool query and knowledge content", async (t) => {
   const lines = [];
-  const close = configureLogging({}, { write: (line) => lines.push(line) });
+  const close = configureLogging({ LOG_LEVEL: "debug" }, { write: (line) => lines.push(line) });
   t.after(close);
   const api = createUpstreams({ crmUrl: "http://crm", saasUrl: "http://saas", saasTenantCode: "0017",
     crmToken: "private-token", saasToken: "private-token" });
@@ -146,16 +150,24 @@ test("internal requests propagate the trace and exclude tool query and knowledge
     if (url.pathname.endsWith("/runtime")) return Response.json({ enabled: true, version: "1", systemPrompt: "",
       guardRules: "private-policy", guardModel: "owner/guard", reasoningModel: "owner/model",
       limits: { perMinute: 3, perDay: 5 }, credit: { available: "1", periodId: "period" } });
-    if (url.pathname.endsWith("/search")) return Response.json([{ title: "private-title", excerpt: "private-text", ref: "1" }]);
+    if (url.pathname.endsWith("/search")) return Response.json([{ title: "private-title", excerpt: "private-text", ref: "private-ref" }]);
+    if (url.pathname.endsWith("/get_trading_details")) return Response.json({ rows: [] });
     return new Response("private-response", { status: 503 });
   });
   await withTrace(trace, async () => {
     const subject = { customerId: "private-customer" };
     await api.settings(subject);
     await api.searchKnowledge(subject, "private-question");
-    await assert.rejects(api.clientTool(subject, "get_payment_orders", { orderId: "private-order" }),
+    await api.clientTool(subject, "get_trading_details", { type: "history", accountId: "private-account" });
+    await assert.rejects(api.clientTool(subject, "get_payment_orders", { orderId: "private-order", type: "private-type" }),
       { code: "crm_unavailable" });
   });
-  assert.equal(JSON.parse(lines.at(-1)).http_status, 503);
+  const events = lines.map((line) => JSON.parse(line));
+  assert.equal(events.find((item) => item.event === "upstream.failed").http_status, 503);
+  assert.equal(events.at(-1).event, "tool.failed");
+  assert.equal(events.at(-1).tool, "get_payment_orders");
+  assert.equal(events.find((item) => item.event === "tool.filters").query_type, "history");
+  assert.equal(events.find((item) => item.event === "tool.completed").result_count, 0);
+  assert.match(events.find((item) => item.event === "knowledge.references").ref_hashes[0], /^[a-f0-9]{16}$/);
   assert.doesNotMatch(lines.join(""), /private-/);
 });

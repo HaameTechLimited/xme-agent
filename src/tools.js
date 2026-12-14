@@ -8,6 +8,12 @@ export function isClientTool(name) {
   return clientToolNames.has(name);
 }
 
+// Only catalog-defined filter names may appear in diagnostics.
+export function toolQueryType(name, type) {
+  const tool = clientTools.find((item) => item.name === name);
+  return tool?.parameters.properties.type?.enum?.includes(type) ? type : undefined;
+}
+
 export function resultIds(data) {
   const rows = Array.isArray(data) ? data : data?.rows ?? [data];
   return rows.flatMap(({ id, accountRef, ticket, deal, positionId }) => {

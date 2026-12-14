@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { RequestError } from "./errors.js";
-import { isClientTool, resultIds } from "./tools.js";
-import { log, traceId } from "./logging.js";
+import { isClientTool, resultIds, toolQueryType } from "./tools.js";
+import { beginTool, failureFields, log, traceId } from "./logging.js";
 
 const text = (value) => typeof value === "string";
 const amount = (value) => text(value) && /^-?\d{1,20}(?:\.\d{1,18})?$/.test(value);
@@ -72,10 +72,27 @@ export function createUpstreams(config) {
   async function clientTool(subject, tool, parameters, signal, verification = false) {
     if (!isClientTool(tool)) throw new RequestError(403, "crm_access_denied");
     const start = performance.now();
-    const data = await crm(`/internal/mcp/tools/${tool}?${new URLSearchParams(parameters)}`, { subject, signal });
-    log.info({ event: "tool.completed", tool, verification, duration_ms: Math.round(performance.now() - start) },
-      "CRM tool completed");
-    return data;
+    const fields = { tool, verification, ...beginTool(verification) };
+    log.info({ ...fields, event: "tool.started" }, "CRM tool started");
+    if (log.isLevelEnabled("debug")) {
+      log.debug({ ...fields, event: "tool.filters",
+        has_account: parameters.accountRef != null || parameters.accountId != null,
+        has_wallet: parameters.walletId != null, has_order: parameters.orderId != null,
+        has_time_range: parameters.startTime != null && parameters.endTime != null,
+        query_type: toolQueryType(tool, parameters.type),
+      }, "Tool filter summary");
+    }
+    try {
+      const data = await crm(`/internal/mcp/tools/${tool}?${new URLSearchParams(parameters)}`, { subject, signal });
+      const rows = Array.isArray(data) ? data : data?.rows;
+      log.info({ ...fields, event: "tool.completed", result_count: Array.isArray(rows) ? rows.length : Number(data != null),
+        duration_ms: Math.round(performance.now() - start) }, "CRM tool completed");
+      return data;
+    } catch (error) {
+      log.warn({ ...fields, event: "tool.failed", ...failureFields(error),
+        duration_ms: Math.round(performance.now() - start) }, "CRM tool failed");
+      throw error;
+    }
   }
 
   return {
@@ -126,20 +143,31 @@ export function createUpstreams(config) {
     async searchKnowledge(subject, question, signal) {
       const start = performance.now();
       const maxPassages = 5;
-      const result = await crm("/internal/xme/knowledge/search", {
-        method: "POST", subject, body: { query: question, limit: maxPassages }, signal,
-      }).catch((error) => {
-        if (error.code === "crm_unavailable") throw new RequestError(503, "knowledge_unavailable");
-        throw error;
-      });
-      if (!Array.isArray(result)) throw new RequestError(503, "knowledge_unavailable");
-      const passages = result.slice(0, maxPassages);
-      if (!passages.every((item) => item && text(item.ref) && item.ref.length > 0 && item.ref.length <= 128
-          && text(item.title) && text(item.excerpt) && item.excerpt.trim())) {
-        throw new RequestError(503, "knowledge_unavailable");
+      log.info({ event: "knowledge.started" }, "Knowledge search started");
+      let passages;
+      try {
+        const result = await crm("/internal/xme/knowledge/search", {
+          method: "POST", subject, body: { query: question, limit: maxPassages }, signal,
+        });
+        if (!Array.isArray(result)) throw new RequestError(503, "knowledge_unavailable");
+        passages = result.slice(0, maxPassages);
+        if (!passages.every((item) => item && text(item.ref) && item.ref.length > 0 && item.ref.length <= 128
+            && text(item.title) && text(item.excerpt) && item.excerpt.trim())) {
+          throw new RequestError(503, "knowledge_unavailable");
+        }
+      } catch (error) {
+        const failure = error.code === "crm_unavailable" ? new RequestError(503, "knowledge_unavailable") : error;
+        log.warn({ event: "knowledge.failed", duration_ms: Math.round(performance.now() - start),
+          ...failureFields(failure) }, "Knowledge search failed");
+        throw failure;
       }
       log.info({ event: "knowledge.searched", hits: passages.length, duration_ms: Math.round(performance.now() - start) },
         "Knowledge search completed");
+      if (passages.length && log.isLevelEnabled("debug")) {
+        log.debug({ event: "knowledge.references", ref_hashes: passages.map(({ ref }) =>
+          createHash("sha256").update(config.saasTenantCode + ":" + ref).digest("hex").slice(0, 16)) },
+        "Knowledge reference fingerprints");
+      }
       return passages.map(({ ref, title, excerpt }) => ({
         ref, title: title.slice(0, 200), excerpt: excerpt.slice(0, 1200),
       }));

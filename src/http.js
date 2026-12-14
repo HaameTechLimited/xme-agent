@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { RequestError, errorCode } from "./errors.js";
-import { bindTurn, failureFields, log, traceId, withTrace } from "./logging.js";
+import { bindTurn, failureFields, log, traceId, traceSummary, withTrace } from "./logging.js";
 
 const namespace = "/internal/agent";
 const idPattern = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -121,7 +121,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
           });
           sendTurn(response, turn);
           response.end();
-          const fields = { status: turn.status, replay: Boolean(started.replay),
+          const fields = { ...traceSummary(), status: turn.status, replay: Boolean(started.replay),
             duration_ms: Math.round(performance.now() - start), error_code: turn.result?.code };
           if (turn.status === "interrupted" || disconnect.signal.aborted) {
             log.warn({ ...fields, event: "chat.interrupted" }, "Chat interrupted");
@@ -151,7 +151,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
     } catch (error) {
       const code = errorCode(error);
       const status = error instanceof RequestError ? error.status : 503;
-      const fields = { event: chat ? "chat.failed" : "request.failed", ...failureFields(error),
+      const fields = { event: chat ? "chat.failed" : "request.failed", ...(chat ? traceSummary() : {}), ...failureFields(error),
         duration_ms: Math.round(performance.now() - start), http_status: status };
       if (chat && signal.aborted) {
         log.warn({ ...fields, event: "chat.interrupted" }, "Chat interrupted");

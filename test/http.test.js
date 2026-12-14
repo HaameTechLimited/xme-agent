@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createHttpServer } from "../src/http.js";
+import { configureLogging } from "../src/logging.js";
 import { createOpenRouter, reconcileAttempts } from "../src/models.js";
 import { createAgentPool, createRuntime } from "../src/runtime.js";
 import { AgentStore } from "../src/store.js";
@@ -58,14 +59,14 @@ function json(response, body, status = 200) {
 }
 
 function stream(response, id, model, delta, { tools = false, cost = 0.001, truncated = false,
-  inputTokens = 10, outputTokens = 5, cacheReadTokens, cacheWriteTokens, reasoningTokens } = {}) {
+  inputTokens = 10, outputTokens = 5, cacheReadTokens, cacheWriteTokens, reasoningTokens, finishReason } = {}) {
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const push = (choices, usage) => response.write(`data: ${JSON.stringify({
     id, model, object: "chat.completion.chunk", choices, usage,
   })}\n\n`);
   push([{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }]);
   if (truncated) return response.end("data: broken-json\n\n");
-  push([{ index: 0, delta: {}, finish_reason: tools ? "tool_calls" : "stop" }]);
+  push([{ index: 0, delta: {}, finish_reason: finishReason ?? (tools ? "tool_calls" : "stop") }]);
   push([], { prompt_tokens: inputTokens, completion_tokens: outputTokens, total_tokens: inputTokens + outputTokens,
     prompt_tokens_details: { cached_tokens: cacheReadTokens, cache_write_tokens: cacheWriteTokens },
     completion_tokens_details: { reasoning_tokens: reasoningTokens }, cost, is_byok: false });
@@ -173,7 +174,8 @@ async function fixture(t) {
         if (body.model === guardModel) {
           if (state.guardDelayMs) await new Promise((resolve) => setTimeout(resolve, state.guardDelayMs));
           if (state.waitOnGuard) await state.waitOnGuard;
-          return stream(response, generation, body.model, { content: state.guardVerdict }, { cost: 0.01 });
+          if (state.guardStatus) return json(response, { error: { message: "private-provider-error" } }, state.guardStatus);
+          return stream(response, generation, body.model, { content: state.guardVerdict }, { cost: 0.01, ...state.guardUsage });
         }
         if (isSummaryRequest(body)) {
           return stream(response, generation, body.model, { content: "已压缩旧对话：保留页面导航问题。" }, { cost: 0.01 });
@@ -246,6 +248,112 @@ async function fixture(t) {
 const question = (message, conversationId) => ({ clientMessageId: randomUUID(), message, conversationId });
 const modelNames = (state) => state.models.map(({ model }) => model);
 const integration = (name, run) => test(name, async (t) => run(await fixture(t)));
+
+function captureTrace(t) {
+  const records = [];
+  const close = configureLogging({ LOG_LEVEL: "debug" }, { write: (line) => records.push(JSON.parse(line)) });
+  t.after(async () => {
+    await close();
+    configureLogging({ LOG_LEVEL: "silent" });
+    assert.doesNotMatch(JSON.stringify(records), /private-|account-1|\*\*\*2048|1250\.00|test-customer|synthetic-only/);
+  });
+  return records;
+}
+
+test("守卫截断、非法枚举、空结果及上游异常可区分，SSE 仍返回原错误码", async (t) => {
+  const { state, chat } = await fixture(t);
+  const logs = captureTrace(t);
+  for (const [answer, finishReason, httpStatus, reason] of [
+    ["private-partial", "length", 200, "output_truncated"],
+    ["PASS", "stop", 200, "invalid_verdict"],
+    ["", "stop", 200, "empty_response"],
+    ["", null, 429, "provider_rate_limited"],
+    ["", null, 401, "provider_auth_failed"],
+    ["", null, 504, "provider_timeout"],
+    ["", null, 503, "provider_error"],
+    ["", "network_error", 200, "network_error"],
+    ["", "content_filter", 200, "provider_content_filter"],
+  ]) {
+    logs.length = 0;
+    state.guardVerdict = answer;
+    state.guardUsage = { finishReason, outputTokens: 16 };
+    state.guardStatus = httpStatus === 200 ? null : httpStatus;
+    const reply = await chat(question("private-question"));
+    assert.equal(reply.events.at(-1).data.code, "guard_unavailable");
+    const failed = logs.find((item) => item.event === "guard.failed");
+    assert.equal(failed.failure_reason, reason);
+    assert.equal(failed.http_status, httpStatus);
+    assert.equal(failed.max_output_tokens, 16);
+    assert.equal(failed.context_messages, 1);
+    assert.equal(failed.history_messages, 0);
+    if (finishReason) {
+      assert.equal(failed.finish_reason, finishReason);
+      assert.equal(failed.output_tokens, 16);
+    }
+    assert.equal(logs.at(-1).guard_calls, 1);
+    assert.equal(logs.at(-1).reasoning_calls, 0);
+  }
+});
+
+test("模型限流、知识库失败及结算失败分别定位，未确认费用不计入汇总", async (t) => {
+  const { state, chat } = await fixture(t);
+  const logs = captureTrace(t);
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledgeUnavailable = true;
+  await chat(question("private-query"));
+  assert.equal(logs.find((row) => row.event === "knowledge.failed")?.error_code, "knowledge_unavailable");
+  assert.equal(logs.at(-1).reasoning_calls, 0);
+
+  state.knowledgeUnavailable = false;
+  state.rejectChargeStage = "reasoning";
+  await chat(question("private-query"));
+  assert.equal(logs.at(-1).charged_calls, 1);
+  assert.equal(logs.at(-1).charged_credits, 1);
+  assert.equal(logs.find((row) => row.event === "accounting.failed")?.stage, "reasoning");
+
+  state.rejectChargeStage = null;
+  state.settings = { ...settings, limits: { perMinute: 1, perDay: 1 } };
+  await chat(question("private-query"));
+  assert.equal(logs.find((row) => row.event === "model.rejected")?.error_code, "agent_rate_limited");
+  assert.equal(logs.at(-1).reasoning_calls, 0);
+});
+
+test("同一 trace 记录模型决策、工具、知识、复核和已确认费用，重放不重复计算", async (t) => {
+  const { state, chat } = await fixture(t);
+  const logs = captureTrace(t);
+  state.modelTools = [listAccounts, accountDetail];
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ title: "private-title", ref: "private-ref", excerpt: "private-knowledge" }];
+  state.answerText = "private-answer";
+  const input = question("private-question");
+  const reply = await chat(input);
+  assert.equal(reply.events.at(-1).event, "done");
+  const all = (event) => logs.filter((item) => item.event === event);
+  assert.equal(new Set(logs.map((item) => item.trace_id)).size, 1);
+  assert.deepEqual(logs.map((item) => item.event_seq), logs.map((_, index) => index + 1));
+  assert.deepEqual(all("model.completed").map(({ round, decision }) => [round, decision]),
+    [[1, "tool_call"], [2, "tool_call"], [3, "final_answer"]]);
+  assert.deepEqual(all("model.completed")[0].selected_tools, ["get_trading_accounts"]);
+  assert.equal(all("knowledge.searched")[0].hits, 1);
+  assert.equal(all("tool.started").length, 4);
+  assert.equal(all("tool.completed").filter((item) => item.verification).length, 2);
+  assert.equal(all("tool.completed")[0].result_count, 1);
+  assert.equal(all("delivery.verified").length, 1);
+  const summary = logs.at(-1);
+  assert.equal(summary.event, "chat.completed");
+  assert.equal(summary.guard_calls, 1);
+  assert.equal(summary.reasoning_calls, 3);
+  assert.equal(summary.tool_calls, 2);
+  assert.equal(summary.verification_calls, 2);
+  assert.equal(summary.input_tokens, 40);
+  assert.equal(summary.output_tokens, 20);
+  assert.equal(summary.charged_credits, 1.3);
+  await chat(input);
+  assert.equal(logs.at(-1).replay, true);
+  assert.equal(logs.at(-1).charged_credits, 0);
+  assert.equal(logs.at(-1).tool_calls, 0);
+  assert.equal(logs.at(-1).verification_calls, 2);
+});
 
 integration("两个调用方向共用租户库凭据，重启后同时使用轮换值", async ({ get, pool, state, chat, restart }) => {
   const path = "/internal/agent/conversations";

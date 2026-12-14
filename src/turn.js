@@ -56,8 +56,20 @@ async function generate({ question, entries, modelRun, router, config, signal, o
 }
 
 export function createTurnService({ store, upstreams, router }) {
-  function verifyStored(subject, result, signal, checks) {
-    return upstreams.authorizeDelivery(subject, result?.references ?? [], signal, checks);
+  async function verifyStored(subject, result, signal, checks) {
+    const references = result?.references ?? [];
+    const start = performance.now();
+    try {
+      await upstreams.authorizeDelivery(subject, references, signal, checks);
+      if (references.length) {
+        log.info({ event: "delivery.verified", reference_count: references.length,
+          duration_ms: Math.round(performance.now() - start) }, "Delivery authorized");
+      }
+    } catch (error) {
+      log.warn({ event: "delivery.failed", reference_count: references.length, ...failureFields(error),
+        duration_ms: Math.round(performance.now() - start) }, "Delivery verification failed");
+      throw error;
+    }
   }
 
   return {
@@ -68,7 +80,10 @@ export function createTurnService({ store, upstreams, router }) {
         return { replay: previous };
       }
       const config = await upstreams.settings(subject, signal);
-      log.debug({ event: "runtime.loaded", knowledge_enabled: config.tenant.knowledgeEnabled }, "Runtime loaded");
+      log.info({ event: "runtime.loaded", knowledge_enabled: config.tenant.knowledgeEnabled,
+        guard_model: config.guardModel, reasoning_model: config.reasoningModel }, "Runtime loaded");
+      log.debug({ event: "runtime.versions", platform_version: config.platform.version,
+        tenant_version: config.tenant.version }, "Configuration versions");
       log.info({ event: "credit.checked", available: true }, "Credit available");
       signal.throwIfAborted();
       const turn = await store.begin(subject, input);
