@@ -8,9 +8,9 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 | 分支 | APP_ENV | 默认配置 |
 | --- | --- | --- |
-| `develop` | `test` | [测试](config/application-test.env) |
-| `release` | `staging` | [预发](config/application-staging.env) |
-| `master` | `prod` | [生产](config/application-prod.env) |
+| `develop` | `test` | [`.env.test`](.env.test) |
+| `release` | `staging` | [`.env.staging`](.env.staging) |
+| `master` | `prod` 或 `production` | [`.env.production`](.env.production) |
 
 服务与补账任务依次按 `APP_ENV`、`GIT_BRANCH`、本地 Git 分支选择配置。显式注入的 `HCS_SAAS_URL` 优先。本地联调用 `APP_ENV=dev` 和自己的 `.env`。未匹配环境时须显式提供 SaaS 地址。
 

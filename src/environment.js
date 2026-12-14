@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 
-const profiles = { develop: "test", release: "staging", master: "prod" };
+const profiles = { develop: "test", release: "staging", master: "production" };
 
 function localBranch() {
   if (!existsSync(new URL("../.git", import.meta.url))) return;
@@ -13,8 +13,10 @@ function localBranch() {
 }
 
 export function loadEnvironment(env = process.env) {
-  const profile = env.APP_ENV || profiles[env.GIT_BRANCH || localBranch()];
+  const name = env.APP_ENV || profiles[env.GIT_BRANCH || localBranch()];
+  const profile = name === "prod" ? "production" : name;
   if (!Object.values(profiles).includes(profile)) return env;
-  const file = new URL(`../config/application-${profile}.env`, import.meta.url);
-  return { ...parseEnv(readFileSync(file, "utf8")), ...env, APP_ENV: profile };
+  const file = new URL(`../.env.${profile}`, import.meta.url);
+  const defaults = parseEnv(readFileSync(file, "utf8"));
+  return { ...defaults, ...env, APP_ENV: env.APP_ENV || defaults.APP_ENV };
 }

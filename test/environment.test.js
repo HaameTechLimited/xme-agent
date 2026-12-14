@@ -16,6 +16,9 @@ test("each deployment branch selects its own SaaS endpoint", () => {
 });
 
 test("runtime overrides take precedence and local settings stay isolated", () => {
+  for (const APP_ENV of ["prod", "production"]) {
+    assert.equal(loadEnvironment({ APP_ENV, GIT_BRANCH: "develop" }).HCS_SAAS_URL, "https://saas-bked.haame.com");
+  }
   const env = loadEnvironment({ GIT_BRANCH: "master", APP_ENV: "test" });
   assert.equal(env.HCS_SAAS_URL, "https://saas.hcs55.com:38443");
   assert.equal(loadEnvironment({ ...env, HCS_SAAS_URL: "http://localhost" }).HCS_SAAS_URL, "http://localhost");
