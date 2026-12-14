@@ -8,14 +8,14 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 | 分支 | APP_ENV | 默认配置 |
 | --- | --- | --- |
-| 本地默认 | `dev` | [`.env.dev`](.env.dev) |
+| 本地默认 | `dev` | `.env`（本地创建） |
 | `develop` | `test` | [`.env.test`](.env.test) |
 | `release` | `staging` | [`.env.staging`](.env.staging) |
 | `master` | `prod` 或 `production` | [`.env.production`](.env.production) |
 
-服务和补账任务优先使用 `APP_ENV`，其次按部署传入的 `GIT_BRANCH` 匹配，默认读取 `.env.dev`。本地切换 Git 分支不会切换环境。
+服务和补账任务优先使用 `APP_ENV`，其次按部署传入的 `GIT_BRANCH` 匹配，默认读取 `.env`。本地切换 Git 分支不会切换环境。
 
-仅开发环境会加载项目根目录的私有 `.env`。在其中填写 `DATABASE_URL`、`HCS_SAAS_XME_AGENT_SERVICE_TOKEN`、`OPENROUTER_API_KEY`，按需覆盖本机服务地址。进程环境变量优先级最高。
+仅开发环境会加载项目根目录的私有 `.env`。在其中填写 `DATABASE_URL`、`CRM_ADAPTER_URL`、`HCS_SAAS_URL`、`HCS_SAAS_XME_AGENT_SERVICE_TOKEN` 和 `OPENROUTER_API_KEY`。进程环境变量优先级最高。
 
 部署时按租户注入 `DATABASE_URL` 和 `CRM_ADAPTER_URL`，通过 Secret 注入 `OPENROUTER_API_KEY` 和 `HCS_SAAS_XME_AGENT_SERVICE_TOKEN`。同一环境的 SaaS 和各租户 Agent 共用同一枚服务凭据。
 

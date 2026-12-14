@@ -3,10 +3,9 @@ import { test } from "node:test";
 import { loadEnvironment } from "../src/environment.js";
 
 test("local startup defaults to dev even on a deployment branch checkout", () => {
-  const env = loadEnvironment({});
+  const env = loadEnvironment({ CRM_ADAPTER_URL: "http://localhost:8089" });
   assert.equal(env.APP_ENV, "dev");
-  assert.ok(env.CRM_ADAPTER_URL);
-  assert.ok(env.HCS_SAAS_URL);
+  assert.equal(env.CRM_ADAPTER_URL, "http://localhost:8089");
   assert.equal(loadEnvironment({ APP_ENV: "dev", GIT_BRANCH: "master" }).APP_ENV, "dev");
 });
 
