@@ -40,7 +40,7 @@ test("历史按本次请求合并相同查询，逐条检查可见范围，下�
 });
 
 const databaseUrl = process.env.XME_TEST_DATABASE_URL;
-test("历史按十轮翻页，追问仍读取最近百轮的上一次成功选择", { skip: !databaseUrl }, async (t) => {
+test("历史按十轮翻页，同秒新增记录不影响后续页和客户隔离", { skip: !databaseUrl }, async (t) => {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test");
   const pool = createAgentPool(databaseUrl);
   const db = await pool.getConnection();
@@ -58,11 +58,10 @@ test("历史按十轮翻页，追问仍读取最近百轮的上一次成功选�
   const empty = { items: [], hasMore: false, nextCursor: null };
   assert.deepEqual(await store.history(subject, conversation), empty);
   calls = 0;
-  const selected = { kind: "trading", id: "account" };
   const rows = Array.from({ length: 103 }, (_, i) => [
     randomUUID(), conversation, i === 102 ? "another" : subject.customerId, randomUUID(), String(i),
     i === 101 ? "failed" : "completed",
-    JSON.stringify({ text: String(i), selected: i === 2 ? selected : i < 2 || i > 100 ? { id: "other" } : undefined }),
+    JSON.stringify({ text: String(i) }),
     "2026-01-01 00:00:00",
   ]);
   await db.query(`INSERT INTO xme_agent_turn
@@ -74,8 +73,6 @@ test("历史按十轮翻页，追问仍读取最近百轮的上一次成功选�
   assert.equal(history.items[0].question, "92");
   assert.equal(history.items.at(-1).question, "101");
   assert.equal(history.nextCursor, rows[92][0]);
-  assert.deepEqual(await store.latestSelection(subject, conversation), selected);
-  assert.equal(calls, 2);
 
   // 新的提问不能挤走较早页中的记录。相同秒内依靠主键保持顺序。
   await db.execute("INSERT INTO xme_agent_turn (request_id,conversation_id,customer_id,client_message_id,question,status) VALUES (?, ?, ?, ?, 'new', 'running')",
@@ -92,8 +89,5 @@ test("历史按十轮翻页，追问仍读取最近百轮的上一次成功选�
   assert.deepEqual(await store.history(subject, conversation, rows[0][0]), empty);
   assert.deepEqual(await store.history(subject, conversation, rows[102][0]), empty);
 
-  await db.execute("UPDATE xme_agent_turn SET status = 'failed' WHERE request_id = ?", [rows[2][0]]);
-  assert.equal(await store.latestSelection(subject, conversation), undefined);
   await assert.rejects(store.history({ customerId: "another" }, conversation), { status: 404 });
-  assert.equal(await store.latestSelection({ customerId: "another" }, conversation), undefined);
 });

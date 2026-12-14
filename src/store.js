@@ -4,16 +4,6 @@ import { RequestError } from "./errors.js";
 const turnFields = "request_id AS id, conversation_id AS conversationId, question, status, response_payload AS result";
 const conversationPageSize = 20;
 const historyPageSize = 10;
-const selectionWindow = 100;
-
-// 时间相同的记录按主键续查，展开范围条件让 MySQL 使用索引中的主键后缀。
-const recentTurns = (before, limit) => `
-  FROM xme_agent_turn t JOIN xme_agent_conversation c USING (conversation_id, customer_id)
-  ${before ? `JOIN xme_agent_turn anchor ON anchor.request_id = ?
-    AND anchor.conversation_id = t.conversation_id AND anchor.customer_id = t.customer_id` : ""}
-  WHERE t.conversation_id = ? AND t.customer_id = ?
-    ${before ? `AND (t.created_at < anchor.created_at OR (t.created_at = anchor.created_at AND t.id < anchor.id))` : ""}
-  ORDER BY t.created_at DESC, t.id DESC LIMIT ${limit}`;
 
 function page(items, size, cursor) {
   const hasMore = items.length > size;
@@ -211,9 +201,16 @@ export class AgentStore {
   async history(subject, conversationId, before) {
     const params = [conversationId, subject.customerId];
     if (before) params.unshift(before);
+    // 时间相同的记录按主键续查，展开范围条件让 MySQL 使用索引中的主键后缀。
     const records = await rows(this.pool, `
       SELECT t.request_id AS id, t.question, t.status, t.response_payload AS result
-      ${recentTurns(before, historyPageSize + 1)}`, params);
+      FROM xme_agent_turn t JOIN xme_agent_conversation c USING (conversation_id, customer_id)
+      ${before ? `JOIN xme_agent_turn anchor ON anchor.request_id = ?
+        AND anchor.conversation_id = t.conversation_id AND anchor.customer_id = t.customer_id` : ""}
+      WHERE t.conversation_id = ? AND t.customer_id = ?
+        ${before ? `AND (t.created_at < anchor.created_at OR (t.created_at = anchor.created_at AND t.id < anchor.id))` : ""}
+      ORDER BY t.created_at DESC, t.id DESC LIMIT ${historyPageSize + 1}
+    `, params);
     if (!records.length) {
       const [owner] = await rows(this.pool,
         "SELECT 1 FROM xme_agent_conversation WHERE conversation_id = ? AND customer_id = ?",
@@ -223,17 +220,6 @@ export class AgentStore {
     const result = page(records, historyPageSize, row => row.id);
     result.items.reverse();
     return result;
-  }
-
-  async latestSelection(subject, conversationId) {
-    const [row] = await rows(this.pool, `
-      SELECT selected FROM (
-        SELECT t.id, t.created_at, t.status, t.response_payload->'$.selected' AS selected ${recentTurns(null, selectionWindow)}
-      ) recent
-      WHERE status = 'completed' AND selected IS NOT NULL
-      ORDER BY created_at DESC, id DESC LIMIT 1
-    `, [conversationId, subject.customerId]);
-    return row?.selected;
   }
 
   newAttempt({ id, requestId, periodId, stage, modelId }, subject, limits) {
