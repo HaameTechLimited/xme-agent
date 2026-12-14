@@ -1,11 +1,13 @@
 import { createRuntime } from "./runtime.js";
+import { loadEnvironment } from "./environment.js";
 import { reconcileAttempts } from "./models.js";
 import { configureLogging, failureFields, log } from "./logging.js";
 
-const closeLogging = configureLogging();
+const environment = loadEnvironment();
+const closeLogging = configureLogging(environment);
 let runtime;
 try {
-  runtime = await createRuntime();
+  runtime = await createRuntime(environment);
   log.setBindings({ tenant: runtime.config.saasTenantCode });
   await runtime.store.ready();
   await reconcileAttempts({

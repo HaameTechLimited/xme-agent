@@ -6,7 +6,15 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一租户数据库和 CRM Client 地址。用 [.env.example](.env.example) 配置进程环境。
 
-Agent 通过 `HCS_SAAS_URL` 访问 SaaS。同一环境的 SaaS 和各租户 Agent 实例通过 `HCS_SAAS_XME_AGENT_SERVICE_TOKEN` 共用一枚服务凭据。
+| 分支 | APP_ENV | 默认配置 |
+| --- | --- | --- |
+| `develop` | `test` | [测试](config/application-test.env) |
+| `release` | `staging` | [预发](config/application-staging.env) |
+| `master` | `prod` | [生产](config/application-prod.env) |
+
+服务与补账任务依次按 `APP_ENV`、`GIT_BRANCH`、本地 Git 分支选择配置。显式注入的 `HCS_SAAS_URL` 优先。本地联调用 `APP_ENV=dev` 和自己的 `.env`。未匹配环境时须显式提供 SaaS 地址。
+
+部署时按租户注入 `DATABASE_URL` 和 `CRM_ADAPTER_URL`，通过 Secret 注入 `OPENROUTER_API_KEY` 和 `HCS_SAAS_XME_AGENT_SERVICE_TOKEN`。同一环境的 SaaS 和各租户 Agent 共用同一枚服务凭据。
 
 首次部署 XME 时，在已初始化的 CRM 租户库执行 [xme-agent.sql](sql/xme-agent.sql)。脚本创建五张 XME 表，并在 `sys_config` 预留 `sys.internal.xme.client.service-token`。填写至少 32 位可见 ASCII 的随机密钥，供 XME 调用 CRM Client 和 CRM 登录网关转发到 XME 共用。
 
@@ -17,7 +25,9 @@ npm ci --ignore-scripts
 node --env-file=.env src/main.js
 ```
 
-默认监听 `127.0.0.1:8092`。容器可用 `docker build -t xme-agent .` 构建。对话使用 SSE，入口网关需关闭缓冲并允许服务最长 85 秒的单轮处理时间。网关经内网访问服务并负责校验登录、注入客户身份。已完成但尚未扣减的成本，以及带 generation ID 的迟到回执，可用相同环境定期执行 `npm run reconcile`。节点进程收到终止信号后停止接受新连接并等待对话结束。
+容器运行时设置 `APP_ENV`，也可构建时传入分支短名，例如 `docker build --build-arg GIT_BRANCH=develop -t xme-agent .`。跨环境复用镜像时显式指定目标环境。
+
+默认监听 `127.0.0.1:8092`。对话使用 SSE，入口网关需关闭缓冲并允许服务最长 85 秒的单轮处理时间。网关经内网访问服务并负责校验登录、注入客户身份。已完成但尚未扣减的成本，以及带 generation ID 的迟到回执，可用相同环境定期执行 `npm run reconcile`。节点进程收到终止信号后停止接受新连接并等待对话结束。
 
 Pi SDK 负责同会话续接和自动压缩。MySQL 保存裁剪后的会话快照，保留摘要和近期消息。知识和私有工具轮次在快照中保留占位。每轮受理时校验 Credit 并绑定配额期，已受理的一轮可以结算为负余额，下一条新提问要求余额为正。守卫、推理和压缩按实际模型费用逐次结算。SaaS 运行接口返回固定的守卫和 Agent 模型。推理、工具续跑和压缩使用同一个 Agent 模型，并按每次调用执行客户限流。Pi 默认注册 CRM Client 的八项工具。余额直查复用钱包或交易账户查询，结果通过 SSE `delta.text` 返回。
 

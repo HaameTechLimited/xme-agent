@@ -1,0 +1,24 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { loadEnvironment } from "../src/environment.js";
+
+test("each deployment branch selects its own SaaS endpoint", () => {
+  for (const [branch, profile, url] of [
+    ["develop", "test", "https://saas.hcs55.com:38443"],
+    ["release", "staging", "https://saas-staging.hcs55.com"],
+    ["master", "prod", "https://saas-bked.haame.com"],
+  ]) {
+    const env = loadEnvironment({ GIT_BRANCH: branch, NODE_ENV: "production" });
+    assert.equal(env.APP_ENV, profile);
+    assert.equal(env.HCS_SAAS_URL, url);
+    assert.equal(env.DATABASE_URL, undefined);
+  }
+});
+
+test("runtime overrides take precedence and local settings stay isolated", () => {
+  const env = loadEnvironment({ GIT_BRANCH: "master", APP_ENV: "test" });
+  assert.equal(env.HCS_SAAS_URL, "https://saas.hcs55.com:38443");
+  assert.equal(loadEnvironment({ ...env, HCS_SAAS_URL: "http://localhost" }).HCS_SAAS_URL, "http://localhost");
+  assert.equal(loadEnvironment({ APP_ENV: "dev", GIT_BRANCH: "master" }).HCS_SAAS_URL, undefined);
+  assert.equal(loadEnvironment({ GIT_BRANCH: "feature-xme-ai", NODE_ENV: "production" }).HCS_SAAS_URL, undefined);
+});

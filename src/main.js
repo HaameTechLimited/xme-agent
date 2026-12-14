@@ -1,15 +1,17 @@
 import { createHttpServer } from "./http.js";
 import { once } from "node:events";
 import { createRuntime } from "./runtime.js";
+import { loadEnvironment } from "./environment.js";
 import { startUsageReporting } from "./usage.js";
 import { createTurnService } from "./turn.js";
 import { configureLogging, failureFields, log } from "./logging.js";
 
-const closeLogging = configureLogging();
+const environment = loadEnvironment();
+const closeLogging = configureLogging(environment);
 let runtime;
 let server;
 try {
-  runtime = await createRuntime();
+  runtime = await createRuntime(environment);
   log.setBindings({ tenant: runtime.config.saasTenantCode });
   await runtime.store.ready();
   const { store, config } = runtime;
