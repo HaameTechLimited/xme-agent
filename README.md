@@ -6,7 +6,7 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一租户数据库和 CRM Client 地址。用 [.env.example](.env.example) 配置进程环境。
 
-Agent 通过 `HCS_SAAS_URL` 访问 SaaS。将 SaaS 租户凭据映射 `XME_SAAS_TENANT_TOKENS` 中对应租户的值注入 Agent 的 `HCS_SAAS_XME_AGENT_SERVICE_TOKEN`。
+Agent 通过 `HCS_SAAS_URL` 访问 SaaS。同一环境的 SaaS 和各租户 Agent 实例通过 `HCS_SAAS_XME_AGENT_SERVICE_TOKEN` 共用一枚服务凭据。
 
 首次部署 XME 时，在已初始化的 CRM 租户库执行 [xme-agent.sql](sql/xme-agent.sql)。脚本创建五张 XME 表，并在 `sys_config` 预留 `sys.internal.xme.client.service-token`。填写至少 32 位可见 ASCII 的随机密钥，供 XME 调用 CRM Client 和 CRM 登录网关转发到 XME 共用。
 
@@ -24,6 +24,12 @@ Pi SDK 负责同会话续接和自动压缩。MySQL 保存裁剪后的会话快�
 `pay.gateway.app.id` 中的 SaaS 租户编码按字符串读取，保留前导零。该值用于查询运行配置、查询 Credit 和扣账，并作为 CRM 请求的租户头。`DATABASE_URL` 按 `mysql://用户名:密码@主机:端口/CRM租户库名` 填写。账号或密码中的 URL 保留字符需要编码。XME 自身使用 MySQL 保存会话、限频和用量记录。
 
 统一交付目录 `docs/CRM-XBroker/xme-agent/v0.1.0/` 记录网关 API、CRM 和 SaaS 适配器契约、发版步骤及联验状态。
+
+## 日志
+
+服务及补账进程用 Pino 输出单行 JSON。设置 `APP_ENV` 标记环境，`LOG_LEVEL` 默认 `info`。配置 `HCS_LOGSTASH_DESTINATION=host:port` 后同时向 Logstash TCP 的 `json_lines` 入口发送日志。连接中断每 5 秒重连，内存队列最多保存 1024 条，队满丢弃新日志并在控制台告警。
+
+取 `/agent/chat` 响应头中的 `X-Trace-Id`，用 `trace_id` 检索本次调用。用 SSE 终态的 `requestId` 检索 `request_id` 可关联重放和异步账务。守卫拦截记录 `guard.completed` 和 `verdict=BLOCK`，模型故障记录 `guard.failed`。日志仅记录调用元数据，问题、模型原文、工具参数和返回值均留在业务处理流程内。
 
 ## 验证
 
