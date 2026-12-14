@@ -4,15 +4,18 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 ## 运行
 
-需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一租户数据库和 CRM Client 地址。用 [.env.example](.env.example) 配置进程环境。
+需要 Node.js 22.19+ 和 MySQL 8。每租户部署一套服务，同租户的所有副本使用同一租户数据库和 CRM Client 地址。
 
 | 分支 | APP_ENV | 默认配置 |
 | --- | --- | --- |
+| 本地默认 | `dev` | [`.env.dev`](.env.dev) |
 | `develop` | `test` | [`.env.test`](.env.test) |
 | `release` | `staging` | [`.env.staging`](.env.staging) |
 | `master` | `prod` 或 `production` | [`.env.production`](.env.production) |
 
-服务与补账任务依次按 `APP_ENV`、`GIT_BRANCH`、本地 Git 分支选择配置。显式注入的 `HCS_SAAS_URL` 优先。本地联调用 `APP_ENV=dev` 和自己的 `.env`。未匹配环境时须显式提供 SaaS 地址。
+服务和补账任务优先使用 `APP_ENV`，其次按部署传入的 `GIT_BRANCH` 匹配，默认读取 `.env.dev`。本地切换 Git 分支不会切换环境。
+
+仅开发环境会加载项目根目录的私有 `.env`。在其中填写 `DATABASE_URL`、`HCS_SAAS_XME_AGENT_SERVICE_TOKEN`、`OPENROUTER_API_KEY`，按需覆盖本机服务地址。进程环境变量优先级最高。
 
 部署时按租户注入 `DATABASE_URL` 和 `CRM_ADAPTER_URL`，通过 Secret 注入 `OPENROUTER_API_KEY` 和 `HCS_SAAS_XME_AGENT_SERVICE_TOKEN`。同一环境的 SaaS 和各租户 Agent 共用同一枚服务凭据。
 
@@ -22,7 +25,7 @@ XME v0.1.0 的站内 Agent 服务，使用 Node.js、Pi Coding Agent SDK 和 MyS
 
 ```sh
 npm ci --ignore-scripts
-node --env-file=.env src/main.js
+npm start
 ```
 
 容器运行时设置 `APP_ENV`，也可构建时传入分支短名，例如 `docker build --build-arg GIT_BRANCH=develop -t xme-agent .`。跨环境复用镜像时显式指定目标环境。

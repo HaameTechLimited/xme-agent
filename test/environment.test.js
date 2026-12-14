@@ -2,6 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadEnvironment } from "../src/environment.js";
 
+test("local startup defaults to dev even on a deployment branch checkout", () => {
+  const env = loadEnvironment({});
+  assert.equal(env.APP_ENV, "dev");
+  assert.ok(env.CRM_ADAPTER_URL);
+  assert.ok(env.HCS_SAAS_URL);
+  assert.equal(loadEnvironment({ APP_ENV: "dev", GIT_BRANCH: "master" }).APP_ENV, "dev");
+});
+
 test("each deployment branch selects its own SaaS endpoint", () => {
   for (const [branch, profile, url] of [
     ["develop", "test", "https://saas.hcs55.com:38443"],
@@ -22,6 +30,5 @@ test("runtime overrides take precedence and local settings stay isolated", () =>
   const env = loadEnvironment({ GIT_BRANCH: "master", APP_ENV: "test" });
   assert.equal(env.HCS_SAAS_URL, "https://saas.hcs55.com:38443");
   assert.equal(loadEnvironment({ ...env, HCS_SAAS_URL: "http://localhost" }).HCS_SAAS_URL, "http://localhost");
-  assert.equal(loadEnvironment({ APP_ENV: "dev", GIT_BRANCH: "master" }).HCS_SAAS_URL, undefined);
-  assert.equal(loadEnvironment({ GIT_BRANCH: "feature-xme-ai", NODE_ENV: "production" }).HCS_SAAS_URL, undefined);
+  assert.equal(loadEnvironment({ GIT_BRANCH: "feature-xme-ai" }).APP_ENV, "dev");
 });
