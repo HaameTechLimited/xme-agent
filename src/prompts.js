@@ -21,6 +21,17 @@ ${tenant.systemPrompt}
 ${answerTones.get(tenant.tone) ?? answerTones.get("PROFESSIONAL")}`;
 }
 
+// 仅在本轮主模型推理时加入白名单字段，不进入用户消息、守卫、知识检索或历史摘要。
+export function addPreviousQuery(context, previous) {
+  if (!previous) return context;
+  const selection = previous.listTool ? `
+若要沿用上次的账户或钱包（包括查流水），先调用 listTool 指定的无参数列表工具，只使用本轮唯一标记 previousSelection=true 的对象。未选定、标记缺失或同尾号无法区分时先请客户确认，不能猜测或替换。` : "";
+  const hint = `最近的私有查询仅用于理解相关追问，客户本轮明确指定的对象、币种和时间优先。所有数据均需本轮重新查询，不向客户展示内部引用或标记。
+${JSON.stringify(previous)}${selection}
+账户级资金流水可按账户查询。入金审核记录按客户查询，不能当作指定交易账户的入金结果。`;
+  return { ...context, messages: [{ role: "system", content: hint, timestamp: 0 }, ...context.messages] };
+}
+
 export function addKnowledge(context, knowledge) {
   if (knowledge.length === 0) return context;
   const index = context.messages.findLastIndex(({ role }) => role === "user");

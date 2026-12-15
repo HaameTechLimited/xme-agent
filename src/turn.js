@@ -1,6 +1,6 @@
 import { createModelRun, textOf } from "./models.js";
-import { openPiSession } from "./pi-session.js";
-import { addKnowledge, answerPrompt } from "./prompts.js";
+import { openPiSession, previousQuery } from "./pi-session.js";
+import { addKnowledge, addPreviousQuery, answerPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log } from "./logging.js";
@@ -12,7 +12,7 @@ async function generate({ question, entries, modelRun, router, config, signal, o
     entries,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
-    prepareReasoning: (context) => addKnowledge(context, knowledge),
+    prepareReasoning: (context) => addPreviousQuery(addKnowledge(context, knowledge), tools.previousQuery),
     restricted: () => tools.usesPrivateData || knowledge.length > 0,
   });
   const { session, unsubscribe: unsubscribeCompaction } = pi;
@@ -44,7 +44,7 @@ async function generate({ question, entries, modelRun, router, config, signal, o
       text,
       references: tools.references,
       knowledgeRefs: knowledge.map(({ ref }) => ref),
-      sessionEntries: pi.snapshot(),
+      sessionEntries: pi.snapshot(knowledge.length && !tools.usesPrivateData ? undefined : tools.query),
     };
   } finally {
     saveCheckpoint(pi.checkpoint);
@@ -109,11 +109,12 @@ export function createTurnService({ store, upstreams, router }) {
           result = { text: "这条请求无法处理，请换个问题。" };
         } else {
           const fetchTool = (name, args, scopedSignal) => upstreams.clientTool(subject, name, args, scopedSignal);
-          const tools = createTurnTools({ config, fetchTool, signal });
           const [entries, knowledge] = await Promise.all([
             store.piSession(turn.conversationId),
             config.tenant.knowledgeEnabled ? upstreams.searchKnowledge(subject, question, signal) : [],
           ]);
+          const tools = createTurnTools({ config, fetchTool, signal, question,
+            conversationId: turn.conversationId, previous: previousQuery(entries) });
           result = await generate({
             question, modelRun, router, config, signal, entries, tools, knowledge,
             saveCheckpoint: (entries) => { checkpoint = entries; },

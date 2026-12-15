@@ -150,14 +150,23 @@ async function fixture(t) {
         state.lookups.push(request.headers["x-customer-id"]);
         if (state.denyBalances) return json(response, {}, 403);
         if (state.failWallet && tool === "get_wallets") return json(response, {}, 503);
+        const accounts = state.accounts ?? [{ accountRef: "account-1", account: "***2048" }];
         if (tool === "get_fund_flows") {
-          return json(response, { rows: state.hideFlow ? [] : [{ id: "flow-1", amount: "25.00" }] });
+          const type = url.searchParams.get("type");
+          if (type === "trading" && !accounts.some(({ accountRef }) => accountRef === url.searchParams.get("accountId"))) {
+            return json(response, {}, 403);
+          }
+          const rows = state.hideFlow ? [] : [{
+            id: "flow-1", type, walletId: url.searchParams.get("walletId"), account: type === "trading" ? "***2048" : null,
+            amount: "25.00", currency: "USD", reference: "private-reference", occurredAt: "2026-12-02 13:15:00",
+          }];
+          return json(response, { rows, total: rows.length, pageNum: 1, pageSize: 20, hasMore: false });
         }
         if (state.removeAfterFirstLookup && state.lookups.length > 1) return json(response, []);
-        if (tool === "get_wallets") return json(response, [{ id: "wallet-1", currency: "USD", balance: "1250.00" }]);
-        const account = { accountRef: "account-1", account: "***2048" };
-        return json(response, url.searchParams.has("accountRef")
-          ? { ...account, currency: "USD", balance: "1250.00" } : [account]);
+        if (tool === "get_wallets") return json(response, state.wallets ?? [{ id: "wallet-1", currency: "USD", balance: "1250.00" }]);
+        if (!url.searchParams.has("accountRef")) return json(response, accounts);
+        const account = accounts.find(({ accountRef }) => accountRef === url.searchParams.get("accountRef"));
+        return account ? json(response, { ...account, currency: "USD", balance: "1250.00" }) : json(response, {}, 403);
       }
       if (url.pathname === "/api/v1/generation") {
         return json(response, { data: { id: url.searchParams.get("id"), total_cost: 0.035, tokens_prompt: 12,
@@ -187,7 +196,7 @@ async function fixture(t) {
           return stream(response, generation, body.model, { content: "已输出" }, { truncated: true });
         }
         const round = body.messages.filter(({ role }) => role === "tool").length;
-        const selected = state.modelTools?.[round];
+        const selected = typeof state.modelTools === "function" ? state.modelTools(body.messages, round) : state.modelTools?.[round];
         if (selected && body.tools?.some(({ function: definition }) => definition.name === selected.name)) {
           const id = `call-${round}`;
           const toolCalls = [{ id, type: "function", index: 0,
@@ -541,6 +550,66 @@ integration("交易账户余额由主模型查询并结算，重送不重复扣�
   assert.equal((await chat({ ...input, message: "different" })).status, 409);
 });
 
+integration("私有追问只按本轮重新获取的账户列表选择，重启、重放和同尾号均可区分", async ({ chat, state, pool, restart }) => {
+  state.modelTools = [listAccounts, accountDetail];
+  state.answerText = "本轮专有回答 1250.00";
+  const first = question("账户尾号 2048 的余额是多少？备注 secret-note");
+  const answer = await chat(first);
+  const { conversationId } = answer.events.at(-1).data;
+  const [[snapshot]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+  assert.doesNotMatch(JSON.stringify(snapshot.entries), /1250\.00|本轮专有回答|secret-note|account-1|\*\*\*2048|reasoning\.encrypted/);
+  await restart();
+  const count = state.models.length;
+  assert.deepEqual((await chat(first)).events, answer.events);
+  assert.equal(state.models.length, count);
+  state.accounts = [{ accountRef: "other", account: "***2048" }, { accountRef: "account-1", account: "***2048" }];
+  state.answerText = "已查询最新流水";
+  // 模型必须从真实请求中的上下文找到对象，不能预先指定第二轮的账户。
+  state.modelTools = (messages, round) => {
+    if (!round && JSON.stringify(messages).includes("get_trading_accounts")) return listAccounts;
+    if (round === 1) {
+      const selected = JSON.parse(messages.at(-1).content).find((item) => item.previousSelection);
+      if (selected) return { name: "get_fund_flows", parameters: { type: "trading", accountId: selected.accountRef } };
+    }
+  };
+  const next = await chat(question("它最近的资金流水呢？", conversationId));
+  assert.equal(next.events.at(-1).event, "done");
+  assert.doesNotMatch(JSON.stringify(state.models[count].messages), /get_trading_accounts|secret-note|2048/);
+  const initial = JSON.stringify(state.models[count + 1].messages);
+  assert.match(initial, /get_trading_accounts/);
+  assert.doesNotMatch(initial, /secret-note|本轮专有回答|1250\.00|account-1|2048/);
+  const used = state.clientToolCalls.filter(({ tool }) => tool === "get_fund_flows");
+  assert.deepEqual(used.map(({ parameters }) => parameters.accountId), ["account-1", "account-1"]);
+
+  // 撤权后只剩一个相同尾号的对象，不得误认成原来的账户。
+  state.accounts = state.accounts.slice(0, 1);
+  await chat(question("再查一次", conversationId));
+  assert.equal(state.clientToolCalls.filter(({ tool }) => tool === "get_fund_flows").length, 2);
+  const current = state.models.at(-1).messages.at(-1);
+  assert.equal(current.role, "tool");
+  assert.deepEqual(JSON.parse(current.content), state.accounts);
+});
+
+integration("已选钱包和查询日期仅供当前授权内的追问，停用工具后不能继续引用", async ({ chat, state }) => {
+  const startTime = "2026-12-01 00:00:00";
+  const endTime = "2026-12-07 23:59:59";
+  state.modelTools = [{ name: "get_fund_flows", parameters: { type: "wallet", walletId: "wallet-1", startTime, endTime } }];
+  const first = await chat(question("查钱包流水，备注 private-note"));
+  const { conversationId } = first.events.at(-1).data;
+  state.wallets = [{ id: "another", currency: "USD", balance: "5.00" }, { id: "wallet-1", currency: "USD", balance: "19.00" }];
+  state.modelTools = [listWallets];
+  await chat(question("这个钱包现在的余额呢？", conversationId));
+  const initial = JSON.stringify(state.models.at(-2).messages);
+  assert.match(initial, /get_fund_flows/);
+  assert.match(initial, /2026-12-01 00:00:00/);
+  assert.doesNotMatch(initial, /25\.00|flow-1|private-note|wallet-1|private-reference|2026-12-02/);
+  const wallets = JSON.parse(state.models.at(-1).messages.at(-1).content);
+  assert.deepEqual(wallets.filter((row) => row.previousSelection).map(({ id }) => id), ["wallet-1"]);
+  state.platformSettings[tenant] = { ...settings, toolNames: [] };
+  await chat(question("再次查询", conversationId));
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /get_wallets|wallet-1|2026-12-01/);
+});
+
 integration("主模型先澄清余额类型，再按客户追问查询钱包", async ({ chat, state }) => {
   state.answerText = "您想查询钱包还是交易账户？";
   const first = await chat(question("查我的余额"));
@@ -757,7 +826,7 @@ integration("重启后恢复当前会话的 Pi 快照，新会话从当前问题
   assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /页面入口在哪里/);
 });
 
-async function seedLongSession(pool, conversationId) {
+async function seedLongSession(pool, conversationId, query) {
   const session = SessionManager.inMemory();
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   for (let index = 0; index < 10; index += 1) {
@@ -769,6 +838,7 @@ async function seedLongSession(pool, conversationId) {
       usage: { input: 30000, output: 3100, cacheRead: 0, cacheWrite: 0, totalTokens: 33100, cost },
     });
   }
+  if (query) session.appendCustomEntry(query.customType, query.data);
   await pool.execute("UPDATE xme_agent_pi_session SET entries = ? WHERE conversation_id = ?",
     [JSON.stringify([session.getHeader(), ...session.getEntries()]), conversationId]);
 }
@@ -814,6 +884,36 @@ integration("压缩与推理使用同一模型，轮次中断后续接已保存�
   state.routerFailure = null;
   assert.equal((await chat(question("继续说明入口", conversationId))).events.at(-1).event, "done");
   assert.equal(state.models.filter(isSummaryRequest).length, summaries.length);
+});
+
+integration("受限查询的对象不进入压缩模型，压缩后推理中断仍可重启追问", async ({ chat, pool, state, restart }) => {
+  state.modelTools = [listAccounts, accountDetail];
+  const initial = await chat(question("查询交易账户余额"));
+  const { conversationId } = initial.events.at(-1).data;
+  const read = async () => {
+    const [[row]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+    return row.entries;
+  };
+  const metadata = (await read()).at(-1);
+  assert.equal(metadata.type, "custom");
+  assert(metadata.data.selection);
+  await seedLongSession(pool, conversationId, metadata);
+  state.modelTools = [];
+  state.routerFailure = "stream";
+  const failed = await chat(question("它的交易明细呢？", conversationId));
+  assert.equal(failed.events.at(-1).event, "interrupted");
+  const summaries = state.models.filter(isSummaryRequest);
+  assert(summaries.length > 0);
+  assert(!JSON.stringify(summaries).includes(metadata.data.selection));
+  assert.deepEqual((await read()).at(-1).data, metadata.data);
+  await restart();
+  state.routerFailure = null;
+  state.modelTools = [listAccounts];
+  const next = await chat(question("再查这个账户", conversationId));
+  assert.equal(next.events.at(-1).event, "done");
+  assert(!JSON.stringify(state.models).includes(metadata.data.selection));
+  assert.equal(JSON.parse(state.models.at(-1).messages.at(-1).content)[0].previousSelection, true);
+  assert.equal((await read()).filter(({ type }) => type === "custom").length, 1);
 });
 
 integration("压缩耗尽 Credit 后完成本轮推理，并拒绝下一轮", async ({ chat, pool, state }) => {

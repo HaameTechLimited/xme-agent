@@ -1,5 +1,12 @@
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
+const queryEntry = "xme.private-query";
+
+export function previousQuery(entries) {
+  const last = entries?.at(-1);
+  return last?.type === "custom" && last.customType === queryEntry ? last.data : undefined;
+}
+
 function appendRestrictedTurn(manager, model) {
   manager.appendMessage({ role: "user", content: "上一轮是一次受限查询。", timestamp: 0 });
   manager.appendMessage({
@@ -20,7 +27,9 @@ function snapshot(manager) {
 
 export async function openPiSession({ modelRun, modelRuntime, entries, systemPrompt, tools, prepareReasoning, restricted }) {
   const cwd = process.cwd();
-  const sessionManager = SessionManager.inMemory(cwd, undefined, entries);
+  // 元数据只留最新一份，进入 Pi 前取下，防止对象指纹进入模型消息和压缩摘要。
+  const prior = previousQuery(entries) && entries.at(-1);
+  const sessionManager = SessionManager.inMemory(cwd, undefined, prior ? entries.slice(0, -1) : entries);
   const safeBase = snapshot(sessionManager);
 
   const settingsManager = SettingsManager.inMemory({
@@ -59,11 +68,18 @@ export async function openPiSession({ modelRun, modelRuntime, entries, systemPro
 
   return {
     session, unsubscribe,
-    get checkpoint() { return checkpoint; },
-    snapshot() {
-      if (!restricted()) return snapshot(sessionManager);
-      const safe = SessionManager.inMemory(cwd, undefined, [...(checkpoint ?? safeBase)]);
-      appendRestrictedTurn(safe, modelRun.reasoningModel);
+    get checkpoint() {
+      if (!checkpoint || !prior) return checkpoint;
+      // 本轮失败时仍可复用压缩结果，上次成功查询的元数据随之保留。
+      return [...checkpoint, { ...prior, parentId: checkpoint.at(-1).id ?? null }];
+    },
+    snapshot(query) {
+      let safe = sessionManager;
+      if (restricted()) {
+        safe = SessionManager.inMemory(cwd, undefined, [...(checkpoint ?? safeBase)]);
+        appendRestrictedTurn(safe, modelRun.reasoningModel);
+      }
+      if (query) safe.appendCustomEntry(queryEntry, query);
       return snapshot(safe);
     },
   };

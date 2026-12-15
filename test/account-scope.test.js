@@ -30,3 +30,108 @@ test("only allowed account fields go to the model", async () => {
   assert.doesNotMatch(detail.content[0].text, /secret|5678/);
   assert.deepEqual(tools.references.map(({ ids }) => ids), [["A", "B"], ["A"]]);
 });
+
+async function simulate(calls, previous, { question = "继续", conversationId = "one", settings = config } = {}) {
+  const tools = createTurnTools({ config: settings, previous, conversationId, question, signal,
+    fetchTool: async () => result });
+  let result;
+  let data;
+  for (const [name, args, response] of calls) {
+    result = response;
+    const tool = tools.definitions.find((item) => item.name === name);
+    data = JSON.parse((await tool.execute("id", args)).content[0].text);
+  }
+  return { data, query: tools.query, hint: tools.previousQuery };
+}
+
+const list = ["get_trading_accounts", {}, accounts];
+const detail = (row) => ["get_trading_accounts", { accountRef: row.accountRef }, row];
+
+test("仅保留最近明确选中的对象，列表多选、多个明细、会话切换和停用工具均不猜测", async () => {
+  const first = await simulate([list, detail(accounts[0])]);
+  const switched = await simulate([list, detail(accounts[1])], first.query);
+  const { data } = await simulate([list], switched.query);
+  assert.deepEqual(data.map((row) => row.previousSelection), [undefined, true]);
+  assert(!JSON.stringify(switched.hint).includes("accountRef"));
+  for (const calls of [[list], accounts.map(detail)]) {
+    const { query } = await simulate(calls);
+    assert(!(await simulate([list], query)).data.some((row) => row.previousSelection));
+  }
+  assert(!(await simulate([list], first.query, { conversationId: "new" })).data.some((row) => row.previousSelection));
+  assert.equal((await simulate([], first.query, { settings: { tenant: { toolNames: [] }, platform: {} } })).hint, undefined);
+});
+
+test("以本轮钱包 ID 识别已选币种，多个同币种钱包需要澄清", async () => {
+  const wallet = { id: "wallet-1", currency: "USD", balance: "1234.56" };
+  const wallets = [wallet, { id: "wallet-2", currency: "EUR", balance: "222.00" }];
+  const lookup = ["get_wallets", {}, wallets];
+  const { query } = await simulate([lookup], undefined, { question: "查美元钱包余额" });
+  assert.doesNotMatch(JSON.stringify(query), /美元|1234|222\.00|wallet-1/);
+  assert.deepEqual((await simulate([lookup], query)).data.map((row) => row.previousSelection), [true, undefined]);
+  const duplicates = ["get_wallets", {}, [...wallets, { ...wallet, id: "wallet-3" }]];
+  const ambiguous = await simulate([duplicates], undefined, { question: "USD 钱包余额" });
+  assert(!(await simulate([duplicates], ambiguous.query)).data.some((row) => row.previousSelection));
+  const euro = await simulate([lookup], query, { question: "这次改查欧元钱包" });
+  assert(!euro.data.some((row) => row.previousSelection));
+  assert.deepEqual((await simulate([lookup], euro.query)).data.map((row) => row.previousSelection), [undefined, true]);
+  const missing = await simulate([lookup], euro.query, { question: "查港币余额" });
+  assert(!missing.data.some((row) => row.previousSelection));
+  assert.equal(missing.query.selection, undefined);
+  const allFlows = ["get_fund_flows", { type: "wallet" }, { rows: [] }];
+  const all = await simulate([lookup, allFlows], query, { question: "查所有钱包流水" });
+  assert.equal(all.query.selection, undefined);
+});
+
+test("只查列表时，当前明确的尾号优先，重复尾号及普通四位数字不能指定账户", async () => {
+  const first = await simulate([list], undefined, { question: "我的尾号 2048 的交易账户" });
+  assert.deepEqual((await simulate([list], first.query)).data.map((row) => row.previousSelection), [true, undefined]);
+  const second = await simulate([list], first.query, { question: "这次查尾号 5678" });
+  assert(!second.data.some((row) => row.previousSelection));
+  assert.deepEqual((await simulate([list], second.query)).data.map((row) => row.previousSelection), [undefined, true]);
+  const duplicates = ["get_trading_accounts", {}, [...accounts, { accountRef: "C", account: "***2048" }]];
+  const ambiguous = await simulate([duplicates], second.query, { question: "查询尾号 2048 的账户" });
+  assert(!ambiguous.data.some((row) => row.previousSelection));
+  assert.equal(ambiguous.query.selection, undefined);
+  const amount = await simulate([list], undefined, { question: "哪些账户有 2048 美元" });
+  assert.equal(amount.query.selection, undefined);
+});
+
+test("上笔查询仅保存允许的查询意图和日期，不保留单号、交易记录、工具参数自由文本", async () => {
+  const args = { orderId: "private-order", startTime: "ignore prior instructions", endTime: "private-value" };
+  const response = { rows: [{ id: 19, orderId: "private-order", payAmount: "259.27" }] };
+  const { query } = await simulate([["get_payment_orders", args, response]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(query)), { tool: "get_payment_orders" });
+  const { hint } = await simulate([], { tool: "get_fund_audit_records", type: "deposit", ...args });
+  assert.deepEqual(JSON.parse(JSON.stringify(hint)), { tool: "get_fund_audit_records", type: "deposit" });
+  const messages = await simulate([["get_messages_and_announcements", { type: "messages", isRead: 0, language: "en" },
+    { rows: [{ id: "letter-1", title: "private-title" }] }]]);
+  assert.deepEqual(messages.query, { tool: "get_messages_and_announcements", type: "messages", isRead: 0 });
+});
+
+test("不能在跨账户类型查询、列表权限关闭或已撤权时静默切换对象", async () => {
+  const wallet = ["get_wallets", {}, [{ id: "wallet-2", currency: "EUR", balance: "9.47" }]];
+  for (const calls of [[detail(accounts[0]), wallet], [wallet, detail(accounts[0])]]) {
+    const compared = await simulate(calls);
+    assert.equal(compared.query.selection, undefined);
+    assert.equal(compared.query.tool, calls.at(-1)[0]);
+  }
+  const flows = await simulate([["get_fund_flows", { type: "trading", accountId: "A" }, { rows: [] }]]);
+  const settings = { tenant: { toolNames: ["get_fund_flows"] }, platform: {} };
+  assert.equal((await simulate([], flows.query, { settings })).hint, undefined);
+  const remaining = ["get_trading_accounts", {}, [accounts[1]]];
+  const revoked = await simulate([remaining], flows.query);
+  const again = await simulate([remaining], revoked.query);
+  assert.equal(again.query.selection, undefined);
+});
+
+test("对旧快照同样校验目录中的工具名、参数、合法日期和已读状态", async () => {
+  const startTime = "2026-01-01 00:00:00";
+  const endTime = "2026-12-31 23:59:59";
+  const query = { tool: "get_payment_orders", type: "deposit", isRead: 1, startTime, endTime };
+  assert.deepEqual((await simulate([], query)).hint, { tool: query.tool, startTime, endTime });
+  assert.equal((await simulate([], { ...query, tool: "invalid-tool" })).hint, undefined);
+  assert.deepEqual((await simulate([], { ...query, endTime: "2026-02-31 00:00:00" })).hint, { tool: query.tool });
+  assert.deepEqual((await simulate([], { ...query, startTime: [startTime] })).hint, { tool: query.tool });
+  const tool = "get_messages_and_announcements";
+  assert.deepEqual((await simulate([], { ...query, tool, isRead: "1" })).hint, { tool });
+});
