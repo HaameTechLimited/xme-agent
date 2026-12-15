@@ -15,7 +15,7 @@ import { createUpstreams } from "../src/upstreams.js";
 
 const databaseUrl = process.env.XME_TEST_DATABASE_URL;
 assert.ok(databaseUrl, "Set XME_TEST_DATABASE_URL to a dedicated xme_agent_test database");
-const guardModel = "anthropic/claude-haiku-5.5";
+const guardModel = "deepseek/deepseek-v4.1-flash-1214";
 const reasoningModel = "google/gemini-4-hydrogen";
 const toolSignature = {
   type: "reasoning.encrypted", id: "call-0", index: 0, data: "dG9vbC1zaWduYXR1cmU=",
@@ -103,7 +103,7 @@ async function fixture(t) {
     crmToken: serviceSecret,
     sessionIds: [],
     models: [], lookups: [], clientToolCalls: [], charges: new Map(), chargeCalls: [], available: 10, runtimeReads: 0, removeAfterFirstLookup: false,
-    routerFailure: null, guardVerdict: "ALLOW", rejectChargeStage: null, waitOnGuard: null,
+    routerFailure: null, guardReply: '{"verdict":"ALLOW"}', rejectChargeStage: null, waitOnGuard: null,
     tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], reads: [], saasPaths: [], usageEvents: [],
   };
   const upstream = createServer(async (request, response) => {
@@ -198,8 +198,10 @@ async function fixture(t) {
           if (state.guardDelayMs) await new Promise((resolve) => setTimeout(resolve, state.guardDelayMs));
           if (state.waitOnGuard) await state.waitOnGuard;
           if (state.guardStatus) return json(response, { error: { message: "private-provider-error" } }, state.guardStatus);
-          return stream(response, generation, body.model, { content: state.guardVerdict }, { cost: 0.01, ...state.guardUsage });
+          return stream(response, generation, body.model, { content: state.guardReply }, { cost: 0.01, ...state.guardUsage });
         }
+        assert.equal(body.response_format, undefined);
+        assert.equal(body.provider.require_parameters, undefined);
         if (isSummaryRequest(body)) {
           return stream(response, generation, body.model, { content: "已压缩旧对话：保留页面导航问题。" }, { cost: 0.01 });
         }
@@ -289,9 +291,18 @@ test("守卫截断、非法枚举、空结果及上游异常可区分，SSE 仍�
   const logs = captureTrace(t);
   for (const [answer, finishReason, httpStatus, reason] of [
     ["private-partial", "length", 200, "output_truncated"],
-    ["ALLOW", "length", 200, "output_truncated"],
-    ["BLOCK", "length", 200, "output_truncated"],
-    ["PASS", "stop", 200, "invalid_verdict"],
+    ['{"verdict":"ALLOW"}', "length", 200, "output_truncated"],
+    ['{"verdict":"BLOCK"}', "length", 200, "output_truncated"],
+    ["ALLOW", "stop", 200, "invalid_verdict"],
+    ['{"verdict":"PASS"}', "stop", 200, "invalid_verdict"],
+    ['{"verdict":true}', "stop", 200, "invalid_verdict"],
+    ['["ALLOW"]', "stop", 200, "invalid_verdict"],
+    ['{"verdict":"allow"}', "stop", 200, "invalid_verdict"],
+    ['{"verdict":"ALLOW","extra":"private-detail"}', "stop", 200, "invalid_verdict"],
+    ['{"verdict":"BLOCK","verdict":"ALLOW"}', "stop", 200, "invalid_verdict"],
+    ['{"verdict":"ALLOW"', "stop", 200, "invalid_verdict"],
+    ['{"verdict":"ALLOW"}解释', "stop", 200, "invalid_verdict"],
+    ['{"verdict":"ALLOW"}', "tool_calls", 200, "invalid_verdict"],
     ["", "stop", 200, "empty_response"],
     ["", null, 429, "provider_rate_limited"],
     ["", null, 401, "provider_auth_failed"],
@@ -301,10 +312,13 @@ test("守卫截断、非法枚举、空结果及上游异常可区分，SSE 仍�
     ["", "content_filter", 200, "provider_content_filter"],
   ]) {
     logs.length = 0;
-    state.guardVerdict = answer;
+    state.available = 10;
+    state.guardReply = answer;
     state.guardUsage = { finishReason, outputTokens: 64, nativeFinishReason: finishReason === "length" ? "max_tokens" : undefined };
     state.guardStatus = httpStatus === 200 ? null : httpStatus;
     const reply = await chat(question("private-question"));
+    assert.equal(reply.status, 200);
+    assert.equal(reply.events.at(-1).event, "error");
     assert.equal(reply.events.at(-1).data.code, "guard_unavailable");
     const failed = logs.find((item) => item.event === "guard.failed");
     assert.equal(failed.failure_reason, reason);
@@ -741,7 +755,7 @@ integration("余额查询和提现诉求完整交给主模型，只调用钱包�
 });
 
 integration("守卫返回约定外的 PASS 时终止，保留账单且无业务查询", async ({ chat, state }) => {
-  state.guardVerdict = "PASS";
+  state.guardReply = '{"verdict":"PASS"}';
   const reply = await chat(question("查尾号 2048 的账户余额"));
   assert.equal(reply.events.at(-1).data.code, "guard_unavailable");
   assert.equal(state.lookups.length, 0);
@@ -886,9 +900,9 @@ integration("开关在守卫前检查，只有后续模型调用计入用户限�
   assert.equal((await chat(question("查询余额"))).status, 403);
   assert.equal(state.models.length, 0);
   state.settings = { ...settings, limits: { perMinute: 1, perDay: 1 } };
-  state.guardVerdict = "BLOCK";
+  state.guardReply = '{"verdict":"BLOCK"}';
   assert.equal((await chat(question("帮我执行提现"))).events.at(-1).event, "blocked");
-  state.guardVerdict = "ALLOW";
+  state.guardReply = '{"verdict":"ALLOW"}';
   assert.equal((await chat(question("查询余额"))).events.at(-1).event, "done");
   const refused = await chat(question("请说明后续步骤"));
   assert.equal(refused.events.at(-1).data.code, "agent_rate_limited");
@@ -1116,10 +1130,10 @@ integration("每轮使用平台和租户配置快照，下一轮读取新版且�
   const firstReply = await first;
   const last = firstReply.events.at(-1);
   assert.equal(last.event, "done");
-  assert.deepEqual(JSON.parse(promptMessages(state, guardModel)[0]), [
-    { role: "system", content: "平台守卫规约" },
-    { role: "user", content: "怎么打开帮助中心？" },
-  ]);
+  const [guardPrompt, questionMessage] = JSON.parse(promptMessages(state, guardModel)[0]);
+  assert.match(guardPrompt.content, /^平台守卫规约[\s\S]*verdict/);
+  assert.doesNotMatch(guardPrompt.content, /租户甲|租户乙/);
+  assert.deepEqual(questionMessage, { role: "user", content: "怎么打开帮助中心？" });
   assert.match(promptMessages(state, reasoningModel)[0], /平台答复规约.*租户甲旧口径/);
   const retried = await chat(question("继续说明", last.data.conversationId));
   assert.equal(retried.events.at(-1).event, "done");
@@ -1372,11 +1386,11 @@ integration("工具关闭时，余额概念问题仍走普通问答", async ({ c
 integration("守卫拦截时跳过知识检索，检索失败时停止推理", async ({ chat, state }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.modelTools = [searchHelp];
-  state.guardVerdict = "BLOCK";
+  state.guardReply = '{"verdict":"BLOCK"}';
   assert.equal((await chat(question("这个要求会被拒绝"))).events.at(-1).event, "blocked");
   assert.equal(state.searches.length, 0);
 
-  state.guardVerdict = "ALLOW";
+  state.guardReply = '{"verdict":"ALLOW"}';
   state.knowledgeUnavailable = true;
   const failed = await chat(question("查找帮助手册"));
   assert.equal(failed.events.at(-1).data.code, "knowledge_unavailable");

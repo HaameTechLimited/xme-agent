@@ -83,9 +83,9 @@ test("a failed reasoning request does not switch models or send tenant tuning", 
   assert.deepEqual(calls, [{ id: "p/primary", temperature: undefined, maxTokens: 800 }]);
 });
 
-test("guard receives only the SaaS system prompt and each newly submitted question", async (t) => {
+test("only guard requests require a strict verdict schema and receive the current question without history", async (t) => {
   const calls = [];
-  const replies = ["ALLOW", "请确认要查询的账户。", "BLOCK"];
+  const replies = ['{ "verdict": "ALLOW" }', "请确认要查询的账户。", '{"verdict":"BLOCK"}'];
   t.mock.method(globalThis, "fetch", async (url, options) => {
     const body = JSON.parse(options.body);
     calls.push(body);
@@ -133,10 +133,24 @@ test("guard receives only the SaaS system prompt and each newly submitted questi
   assert.equal((await turns.start(subject, followUp, signal)).replay.status, "blocked");
   await turns.history(subject, input.conversationId, signal);
   assert.deepEqual(calls.map(({ model }) => model), ["owner/guard", "owner/answer", "owner/guard"]);
-  assert.deepEqual([calls[0].messages, calls[2].messages], [
-    [{ role: "system", content: guardRules }, { role: "user", content: input.message }],
-    [{ role: "system", content: guardRules }, { role: "user", content: followUp.message }],
-  ]);
+  for (const [call, question] of [[calls[0], input.message], [calls[2], followUp.message]]) {
+    assert.deepEqual(call.provider, { allow_fallbacks: false, require_parameters: true });
+    assert.deepEqual(call.reasoning, { enabled: false });
+    assert.equal(call.response_format.type, "json_schema");
+    assert.equal(call.response_format.json_schema.strict, true);
+    assert.deepEqual(call.response_format.json_schema.schema, {
+      type: "object", required: ["verdict"], additionalProperties: false,
+      properties: { verdict: { type: "string", enum: ["ALLOW", "BLOCK"] } },
+    });
+    assert.equal(call.messages.length, 2);
+    assert.equal(call.messages[0].role, "system");
+    assert.ok(call.messages[0].content.startsWith(guardRules));
+    assert.match(call.messages[0].content, /verdict/);
+    assert.doesNotMatch(call.messages[0].content, /CRM 守卫规则|租户回答提示词|平台回答提示词/);
+    assert.deepEqual(call.messages[1], { role: "user", content: question });
+  }
+  assert.equal(calls[1].response_format, undefined);
+  assert.equal(calls[1].provider.require_parameters, undefined);
 });
 
 test("SaaS receives the same tenant proof as CRM and no CRM service secret", async (t) => {

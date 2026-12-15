@@ -84,7 +84,7 @@ test("collector outage bounds the queue and reconnects without blocking writes",
 test("chat records BLOCK separately from invalid verdicts and redacts request and error details", async (t) => {
   const records = [];
   const close = configureLogging({ LOG_LEVEL: "debug" }, { write: (line) => records.push(JSON.parse(line)) });
-  const verdicts = ["BLOCK", "private-malformed-answer"];
+  const verdicts = ['{"verdict":"BLOCK"}', "private-malformed-answer"];
   const turns = createTurnService({
     store: {
       existing: async () => undefined,

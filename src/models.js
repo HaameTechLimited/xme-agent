@@ -12,6 +12,23 @@ const validCost = (value) => typeof value === "number" && Number.isFinite(value)
 const decimalCost = (value) => value.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 18 });
 const tokenCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
+const guardFormat = {
+  type: "json_schema",
+  json_schema: {
+    name: "guard_decision", strict: true,
+    schema: {
+      type: "object", additionalProperties: false, required: ["verdict"],
+      properties: { verdict: { type: "string", enum: ["ALLOW", "BLOCK"] } },
+    },
+  },
+};
+
+function guardVerdict(message, text) {
+  if (message.stopReason !== "stop" || message.content.some(({ type }) => type === "toolCall")) return;
+  // 只接受单字段对象，避免 JSON.parse 将重复的 verdict 静默覆盖。
+  return /^\{\s*"verdict"\s*:\s*"(ALLOW|BLOCK)"\s*\}$/.exec(text)?.[1];
+}
+
 export function createOpenRouter(baseUrl, apiKey) {
   let runtime;
 
@@ -36,14 +53,16 @@ export function createOpenRouter(baseUrl, apiKey) {
     },
 
     send(model, context, { stage, conversationId, signal, maxTokens, captureGeneration, captureUsage, captureResponse }) {
+      const guard = stage === "guard";
       return streamSimple(model, context, {
         apiKey, signal, maxTokens, maxRetries: 0, cacheRetention: "none",
         // Pi 在关闭显式缓存时不转发 sessionId，单独为主模型设置 OpenRouter 路由亲和。
         headers: stage === "reasoning" ? { "x-session-id": conversationId } : undefined,
         onPayload: (payload) => ({
           ...payload,
-          reasoning: stage === "guard" ? { enabled: false } : { effort: "low" },
-          provider: { ...payload.provider, allow_fallbacks: false },
+          reasoning: guard ? { enabled: false } : { effort: "low" },
+          ...(guard && { response_format: guardFormat }),
+          provider: { ...payload.provider, allow_fallbacks: false, ...(guard && { require_parameters: true }) },
         }),
         onResponse: ({ status }) => captureResponse?.(status),
         onProviderStreamEvent: (chunk) => {
@@ -181,7 +200,8 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     const { usage } = message;
     const text = textOf(message).trim();
     const truncated = message.stopReason === "length" || message.rawStopReason === "length";
-    const usable = guard ? message.stopReason === "stop" && ["ALLOW", "BLOCK"].includes(text)
+    const verdict = guard ? guardVerdict(message, text) : undefined;
+    const usable = guard ? Boolean(verdict)
       : Boolean(text || message.content.some(({ type }) => type === "toolCall"));
     const failed = message.stopReason === "error" || truncated || !usable;
     const failureCode = guard ? "guard_unavailable" : "model_unavailable";
@@ -204,7 +224,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
         failure_reason: reason,
         error_code: requestError?.code ?? failureCode }, "Model call failed");
     } else if (guard) {
-      log.info({ ...fields, event: "guard.completed", verdict: text }, "Guard decision");
+      log.info({ ...fields, event: "guard.completed", verdict }, "Guard decision");
     } else {
       const selected = message.content.filter(({ type }) => type === "toolCall")
         .map(({ name }) => isKnownTool(name) ? name : "unknown");
@@ -222,7 +242,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     if (requestError) throw requestError;
     // 截断也会产生费用。结算后中止，避免 Pi 继续执行不完整的工具调用或保存半截回答。
     if (truncated || (guard && !usable)) throw new RequestError(503, failureCode);
-    return message;
+    return guard ? verdict : message;
   }
 
   return {
@@ -231,11 +251,12 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
 
     async guard(question) {
       const context = normalizeContext({
-        systemPrompt: settings.platform.guardRules,
+        systemPrompt: settings.platform.guardRules +
+          '\n以上规则决定判定值。最终输出格式以此为准，只返回 {"verdict":"ALLOW"} 或 {"verdict":"BLOCK"}，不加解释。',
         messages: [{ role: "user", content: question, timestamp: Date.now() }],
       });
-      const message = await attempt(guardModel, context, "guard", () => {}, signal, 64);
-      return textOf(message).trim() === "ALLOW";
+      const verdict = await attempt(guardModel, context, "guard", () => {}, signal, 64);
+      return verdict === "ALLOW";
     },
 
     stream(context, options, stage) {
