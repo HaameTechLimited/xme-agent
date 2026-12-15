@@ -646,7 +646,14 @@ integration("私有追问只按本轮重新获取的账户列表选择，重启�
   assert.equal(next.events.at(-1).event, "done");
   assert.doesNotMatch(JSON.stringify(state.models[count].messages), /get_trading_accounts|secret-note|2048/);
   const initial = JSON.stringify(state.models[count + 1].messages);
-  assert.match(initial, /get_trading_accounts/);
+  for (const body of state.models.slice(count + 1)) {
+    assert.deepEqual(body.messages[0], state.models[1].messages[0]);
+    assert.deepEqual(body.tools, state.models[1].tools);
+    const user = body.messages.findLast(({ role }) => role === "user");
+    assert.equal(user.content.length, 2);
+    assert.equal(user.content[0].text, "它最近的资金流水呢？");
+    assert.match(user.content[1].text, /"listTool":"get_trading_accounts"/);
+  }
   assert.doesNotMatch(initial, /secret-note|本轮专有回答|1250\.00|account-1|2048/);
   const used = state.clientToolCalls.filter(({ tool }) => tool === "get_fund_flows");
   assert.deepEqual(used.map(({ parameters }) => parameters.accountId), ["account-1", "account-1"]);
