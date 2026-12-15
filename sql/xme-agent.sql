@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS xme_agent_model_attempt (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT '自增主键',
     attempt_id CHAR(36) NOT NULL COMMENT '单次模型调用标识，用于扣费和上报去重',
     request_id CHAR(36) NOT NULL COMMENT '所属对话请求标识',
-    period_id VARCHAR(128) CHARACTER SET utf8mb4 NOT NULL COMMENT '调用绑定的 Credit 配额期标识',
+    period_id VARCHAR(128) NOT NULL COMMENT '兼容 SaaS 的 Credit 回传字段，订单归属在结算时确定',
     stage VARCHAR(16) NOT NULL COMMENT '守卫、推理或上下文压缩阶段',
     model_id VARCHAR(160) NOT NULL COMMENT '实际调用的模型标识',
     generation_id VARCHAR(200) CHARACTER SET utf8mb4 COMMENT 'OpenRouter 生成记录标识，用于补查用量和费用',

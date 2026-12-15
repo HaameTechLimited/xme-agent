@@ -116,7 +116,7 @@ async function fixture(t) {
         state.runtimeReads++;
         const policy = state.platformSettings[tenantCode] ?? state.settings ?? settings;
         return json(response, policy.enabled
-          ? { ...policy, credit: { available: String(state.available), periodId: "p0" } }
+          ? { ...policy, credit: { available: String(state.available), periodId: state.periodId ?? "current" } }
           : { enabled: false });
       }
       if (url.pathname.endsWith("/charges")) {
@@ -595,7 +595,7 @@ integration("守卫用尽 Credit 时完成已受理的一轮，再拒绝新提�
   assert.equal(reply.events.at(-1).event, "done");
   assert(state.available < 0);
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
-  assert.deepEqual([...state.charges.values()].map(({ periodId }) => periodId), ["p0", "p0"]);
+  assert.deepEqual([...state.charges.values()].map(({ periodId }) => periodId), ["current", "current"]);
   assert.equal(state.runtimeReads, 1);
   assert.deepEqual((await chat(input)).events, reply.events);
   assert.equal(state.runtimeReads, 1);
@@ -659,18 +659,23 @@ integration("查询途中撤权时不输出余额文本", async ({ chat, state }
   assert(!reply.events.some(({ event }) => event === "delta"));
 });
 
-integration("模型输出后中断时保留部分内容，补回费用只扣一次", async ({ chat, state, pool, runtime }) => {
+integration("模型输出后中断，升级前的待补扣回执仍可按原字段重送且只扣一次", async ({ chat, state, pool, runtime }) => {
+  const accepted = `quota-1796083200000-${"a".repeat(64)}-9223372036854775807`;
+  state.periodId = accepted;
   state.routerFailure = "stream";
   const reply = await chat(question("如何查询说好的订单？"));
   assert.equal(reply.events.at(-1).event, "interrupted");
   assert.equal(reply.events.find(({ event }) => event === "delta").data.text, "已输出");
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
+  state.periodId = "current";
   await pool.query("UPDATE xme_agent_model_attempt SET created_at = TIMESTAMPADD(SECOND, -150, UTC_TIMESTAMP()) WHERE stage = 'reasoning'");
   const reportError = () => assert.fail("reconciliation failed");
   await reconcileAttempts({ ...runtime, reportError });
   await reconcileAttempts({ ...runtime, reportError });
   assert.equal(state.charges.size, 2);
   assert.equal(state.chargeCalls.length, 2);
+  assert.deepEqual([...state.charges.values()].map(({ periodId }) => periodId), [accepted, accepted]);
+  assert.equal(state.runtimeReads, 1);
   assert([...state.charges.values()].some(({ generationId, amountUsd }) => generationId === "gen-2" && amountUsd === "0.035"));
   const [receipt] = (await runtime.store.usageEvents()).filter(({ generationId }) => generationId === "gen-2");
   assert.equal(receipt.cacheReadTokens, 8);
@@ -824,7 +829,7 @@ integration("压缩耗尽 Credit 后完成本轮推理，并拒绝下一轮", as
   assert.equal(charges[0].stage, "guard");
   assert(charges.some(({ stage }) => stage === "compaction"));
   assert.equal(charges.at(-1).stage, "reasoning");
-  assert(charges.every(({ periodId }) => periodId === "p0"));
+  assert(charges.every(({ periodId }) => periodId === "current"));
   assert.equal(state.runtimeReads, 2);
   const modelCount = state.models.length;
   assert.equal((await chat(question("还有什么？", conversationId))).status, 409);
