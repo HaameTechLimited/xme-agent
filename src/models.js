@@ -4,7 +4,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { RequestError } from "./errors.js";
 import { beginModel, failureFields, log, recordCharge, recordTokens, withTrace } from "./logging.js";
-import { isClientTool } from "./tools.js";
+import { isKnownTool } from "./tools.js";
 
 const noCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 const textOf = (message) => message?.content.filter(({ type }) => type === "text").map(({ text }) => text).join("") ?? "";
@@ -201,7 +201,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
       log.info({ ...fields, event: "guard.completed", verdict: textOf(message).trim() }, "Guard decision");
     } else {
       const selected = message.content.filter(({ type }) => type === "toolCall")
-        .map(({ name }) => isClientTool(name) ? name : "unknown");
+        .map(({ name }) => isKnownTool(name) ? name : "unknown");
       const decision = stage === "compaction" ? "summary" : selected.length ? "tool_call" : "final_answer";
       log.info({ ...fields, event: "model.completed", decision, selected_tools: selected }, "Model call completed");
     }

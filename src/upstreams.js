@@ -15,7 +15,7 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error("Invalid adapter URL");
   }
-  return async (path, { method = "GET", subject, body, signal, idempotencyKey, expectedStatus } = {}) => {
+  return async (path, { method = "GET", subject, body, signal, idempotencyKey, expectedStatus, recoverable } = {}) => {
     const headers = { Accept: "application/json", Authorization: `Bearer ${token}` };
     if (tenantProof) headers["X-XME-Tenant-Proof"] = tenantProof;
     const trace = traceId();
@@ -39,6 +39,9 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
       });
       status = response.status;
       if (response.status === 403 && subject) throw new RequestError(403, "crm_access_denied");
+      // 只允许调用方明确声明的业务错误，网关或旧路由的 404 仍按上游故障处理。
+      const code = recoverable?.[status];
+      if (code && (await response.json()).error === code) throw new RequestError(status, code);
       if (!response.ok || (expectedStatus && response.status !== expectedStatus)) throw new RequestError(503, errorCode);
       return response.status === 204 ? undefined : await response.json();
     } catch (error) {
@@ -46,7 +49,7 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
         operation: path.split("?")[0].split("/").at(-1), http_status: status,
         error_code: error instanceof RequestError ? error.code : errorCode,
         duration_ms: Math.round(performance.now() - start), timeout: deadline.aborted };
-      if (signal?.aborted || status === 403) log.warn(fields, "Upstream request stopped");
+      if (signal?.aborted || status === 403 || fields.error_code === recoverable?.[status]) log.warn(fields, "Upstream request stopped");
       else log.error(fields, "Upstream request failed");
       if (error instanceof RequestError) throw error;
       if (signal?.aborted) throw signal.reason;
@@ -95,6 +98,42 @@ export function createUpstreams(config) {
     }
   }
 
+  async function knowledge(subject, operation, body, signal) {
+    const start = performance.now();
+    const search = operation === "search";
+    const recoverable = { 400: "invalid_request", 404: search ? undefined : "knowledge_not_found" };
+    log.info({ event: "knowledge.started", operation }, "Knowledge request started");
+    try {
+      const result = await crm("/internal/xme/knowledge/" + operation, {
+        method: "POST", subject, body, signal, recoverable,
+      });
+      const rows = search ? result : [result];
+      if (!Array.isArray(rows) || rows.length > 5) throw new RequestError(503, "knowledge_unavailable");
+      const passages = rows.map(({ ref, title, excerpt, offset, nextOffset }) => {
+        if (!/^knowledge:[1-9]\d*$/.test(ref) || !text(title) || !text(excerpt) || !Number.isInteger(offset)
+            || (nextOffset != null && !(Number.isInteger(nextOffset) && nextOffset > offset))
+            || (!search && (ref !== body.ref || offset !== body.offset))) {
+          throw new RequestError(503, "knowledge_unavailable");
+        }
+        return { ref, title: title.slice(0, 200), excerpt: excerpt.slice(0, 1200), offset, nextOffset: nextOffset ?? null };
+      });
+      log.info({ event: search ? "knowledge.searched" : "knowledge.read", hits: passages.length,
+        duration_ms: Math.round(performance.now() - start) }, "Knowledge request completed");
+      if (passages.length && log.isLevelEnabled("debug")) {
+        log.debug({ event: "knowledge.references", ref_hashes: passages.map(({ ref }) =>
+          createHash("sha256").update(config.saasTenantCode + ":" + ref).digest("hex").slice(0, 16)) },
+        "Knowledge reference fingerprints");
+      }
+      return search ? passages : passages[0];
+    } catch (error) {
+      if (error instanceof RequestError && recoverable[error.status] === error.code) return { error: error.code };
+      const failure = error instanceof RequestError && error.status === 403 ? error : new RequestError(503, "knowledge_unavailable");
+      log.warn({ event: "knowledge.failed", operation, duration_ms: Math.round(performance.now() - start),
+        ...failureFields(failure) }, "Knowledge request failed");
+      throw failure;
+    }
+  }
+
   return {
     clientTool,
 
@@ -140,37 +179,12 @@ export function createUpstreams(config) {
       };
     },
 
-    async searchKnowledge(subject, question, signal) {
-      const start = performance.now();
-      const maxPassages = 5;
-      log.info({ event: "knowledge.started" }, "Knowledge search started");
-      let passages;
-      try {
-        const result = await crm("/internal/xme/knowledge/search", {
-          method: "POST", subject, body: { query: question, limit: maxPassages }, signal,
-        });
-        if (!Array.isArray(result)) throw new RequestError(503, "knowledge_unavailable");
-        passages = result.slice(0, maxPassages);
-        if (!passages.every((item) => item && text(item.ref) && item.ref.length > 0 && item.ref.length <= 128
-            && text(item.title) && text(item.excerpt) && item.excerpt.trim())) {
-          throw new RequestError(503, "knowledge_unavailable");
-        }
-      } catch (error) {
-        const failure = error.code === "crm_unavailable" ? new RequestError(503, "knowledge_unavailable") : error;
-        log.warn({ event: "knowledge.failed", duration_ms: Math.round(performance.now() - start),
-          ...failureFields(failure) }, "Knowledge search failed");
-        throw failure;
-      }
-      log.info({ event: "knowledge.searched", hits: passages.length, duration_ms: Math.round(performance.now() - start) },
-        "Knowledge search completed");
-      if (passages.length && log.isLevelEnabled("debug")) {
-        log.debug({ event: "knowledge.references", ref_hashes: passages.map(({ ref }) =>
-          createHash("sha256").update(config.saasTenantCode + ":" + ref).digest("hex").slice(0, 16)) },
-        "Knowledge reference fingerprints");
-      }
-      return passages.map(({ ref, title, excerpt }) => ({
-        ref, title: title.slice(0, 200), excerpt: excerpt.slice(0, 1200),
-      }));
+    searchKnowledge(subject, query, signal) {
+      return knowledge(subject, "search", { query, limit: 5 }, signal);
+    },
+
+    readKnowledge(subject, parameters, signal) {
+      return knowledge(subject, "read", parameters, signal);
     },
 
     usage(event) {

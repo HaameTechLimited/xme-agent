@@ -40,6 +40,8 @@ const expectedTools = [
 const listAccounts = { name: "get_trading_accounts", parameters: {} };
 const accountDetail = { name: "get_trading_accounts", parameters: { accountRef: "account-1" } };
 const listWallets = { name: "get_wallets", parameters: {} };
+const searchHelp = { name: "search_knowledge", parameters: { query: "帮助页" } };
+const helpPage = { ref: "knowledge:1", title: "甲帮助页", offset: 0, nextOffset: null };
 
 async function listen(server) {
   server.listen(0, "127.0.0.1");
@@ -100,7 +102,7 @@ async function fixture(t) {
     crmToken: serviceSecret,
     models: [], lookups: [], clientToolCalls: [], charges: new Map(), chargeCalls: [], available: 10, runtimeReads: 0, removeAfterFirstLookup: false,
     routerFailure: null, guardVerdict: "ALLOW", rejectChargeStage: null, waitOnGuard: null,
-    tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], saasPaths: [], usageEvents: [],
+    tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], reads: [], saasPaths: [], usageEvents: [],
   };
   const upstream = createServer(async (request, response) => {
     try {
@@ -134,11 +136,20 @@ async function fixture(t) {
         assert.equal(request.headers.authorization, `Bearer ${state.crmToken}`);
         return json(response, state.tenantSettings[request.headers["x-tenant-code"]] ?? crmSettings);
       }
-      if (url.pathname === "/internal/xme/knowledge/search") {
+      if (url.pathname === "/internal/xme/knowledge/search" || url.pathname === "/internal/xme/knowledge/read") {
+        assert.equal(request.method, "POST");
+        assert.equal(request.headers.authorization, `Bearer ${state.crmToken}`);
         const body = await requestJson(request);
         const tenantCode = request.headers["x-tenant-code"];
         const customerId = request.headers["x-customer-id"];
+        if (url.pathname.endsWith("/read")) {
+          state.reads.push({ tenantCode, customerId, ...body });
+          const failure = state.readErrors?.shift();
+          if (failure) return json(response, { error: failure.code }, failure.status);
+          return state.page ? json(response, state.page) : json(response, { error: "knowledge_not_found" }, 404);
+        }
         state.searches.push({ tenantCode, customerId, ...body });
+        if (state.invalidQuery === body.query) return json(response, { error: "invalid_request" }, 400);
         if (state.knowledgeUnavailable) return json(response, {}, 503);
         return json(response, state.knowledge[tenantCode] ?? []);
       }
@@ -206,7 +217,7 @@ async function fixture(t) {
               function: { name: "get_wallets", arguments: "{}" } });
           }
           return stream(response, generation, body.model, {
-            tool_calls: toolCalls, reasoning_details: [{ ...toolSignature, id }],
+            content: selected.preamble, tool_calls: toolCalls, reasoning_details: [{ ...toolSignature, id }],
           }, { tools: true });
         }
         return stream(response, generation, body.model, {
@@ -255,6 +266,7 @@ async function fixture(t) {
 }
 
 const question = (message, conversationId) => ({ clientMessageId: randomUUID(), message, conversationId });
+const deltaText = (reply) => reply.events.filter(({ event }) => event === "delta").map(({ data }) => data.text).join("");
 const modelNames = (state) => state.models.map(({ model }) => model);
 const integration = (name, run) => test(name, async (t) => run(await fixture(t)));
 
@@ -309,9 +321,10 @@ test("模型限流、知识库失败及结算失败分别定位，未确认费�
   const logs = captureTrace(t);
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.knowledgeUnavailable = true;
+  state.modelTools = [searchHelp];
   await chat(question("private-query"));
   assert.equal(logs.find((row) => row.event === "knowledge.failed")?.error_code, "knowledge_unavailable");
-  assert.equal(logs.at(-1).reasoning_calls, 0);
+  assert.equal(logs.at(-1).reasoning_calls, 1);
 
   state.knowledgeUnavailable = false;
   state.rejectChargeStage = "reasoning";
@@ -330,9 +343,9 @@ test("模型限流、知识库失败及结算失败分别定位，未确认费�
 test("同一 trace 记录模型决策、工具、知识、复核和已确认费用，重放不重复计算", async (t) => {
   const { state, chat } = await fixture(t);
   const logs = captureTrace(t);
-  state.modelTools = [listAccounts, accountDetail];
+  state.modelTools = [listAccounts, accountDetail, searchHelp];
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
-  state.knowledge[tenant] = [{ title: "private-title", ref: "private-ref", excerpt: "private-knowledge" }];
+  state.knowledge[tenant] = [{ ...helpPage, title: "private-title", excerpt: "private-knowledge" }];
   state.answerText = "private-answer";
   const input = question("private-question");
   const reply = await chat(input);
@@ -341,7 +354,7 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
   assert.equal(new Set(logs.map((item) => item.trace_id)).size, 1);
   assert.deepEqual(logs.map((item) => item.event_seq), logs.map((_, index) => index + 1));
   assert.deepEqual(all("model.completed").map(({ round, decision }) => [round, decision]),
-    [[1, "tool_call"], [2, "tool_call"], [3, "final_answer"]]);
+    [[1, "tool_call"], [2, "tool_call"], [3, "tool_call"], [4, "final_answer"]]);
   assert.deepEqual(all("model.completed")[0].selected_tools, ["get_trading_accounts"]);
   assert.equal(all("knowledge.searched")[0].hits, 1);
   assert.equal(all("tool.started").length, 4);
@@ -351,12 +364,12 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
   const summary = logs.at(-1);
   assert.equal(summary.event, "chat.completed");
   assert.equal(summary.guard_calls, 1);
-  assert.equal(summary.reasoning_calls, 3);
+  assert.equal(summary.reasoning_calls, 4);
   assert.equal(summary.tool_calls, 2);
   assert.equal(summary.verification_calls, 2);
-  assert.equal(summary.input_tokens, 40);
-  assert.equal(summary.output_tokens, 20);
-  assert.equal(summary.charged_credits, 1.3);
+  assert.equal(summary.input_tokens, 50);
+  assert.equal(summary.output_tokens, 25);
+  assert.equal(summary.charged_credits, 1.4);
   await chat(input);
   assert.equal(logs.at(-1).replay, true);
   assert.equal(logs.at(-1).charged_credits, 0);
@@ -728,6 +741,18 @@ integration("查询途中撤权时不输出余额文本", async ({ chat, state }
   assert(!reply.events.some(({ event }) => event === "delta"));
 });
 
+integration("过渡文字不绕过账户复核，撤权失败时不泄露余额或误报中断", async ({ chat, state, get }) => {
+  state.modelTools = [{ ...accountDetail, preamble: "我先核对。" }];
+  state.answerText = "余额为 USD 1250.00。";
+  state.removeAfterFirstLookup = true;
+  const reply = await chat(question("查一下余额"));
+  assert.equal(reply.events.at(-1).event, "error");
+  assert.equal(reply.events.at(-1).data.code, "account_access_denied");
+  assert.equal(deltaText(reply), "我先核对。");
+  const history = await (await get(`/internal/agent/conversations/${reply.events.at(-1).data.conversationId}/messages`)).json();
+  assert.equal(history.items.at(-1).text, deltaText(reply));
+});
+
 integration("模型输出后中断，升级前的待补扣回执仍可按原字段重送且只扣一次", async ({ chat, state, pool, runtime }) => {
   const accepted = `quota-1796083200000-${"a".repeat(64)}-9223372036854775807`;
   state.periodId = accepted;
@@ -1021,36 +1046,187 @@ integration("每轮使用平台和租户配置快照，下一轮读取新版且�
   assert.deepEqual(rows[0].response_payload.configVersions, { platform: "platform-v1", tenant: "tenant-v1" });
 });
 
-integration("租户知识只提供给当轮推理，快照以占位记录该轮", async ({ chat, state, pool }) => {
+integration("知识库已开启但模型未调用时，不检索、不受知识服务异常影响", async ({ chat, state }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
-  state.knowledge[tenant] = [{ ref: "kb-a-1", title: "甲帮助页", excerpt: "甲租户内部渠道 蓝鲸入口" }];
+  state.knowledgeUnavailable = true;
+  assert.equal((await chat(question("你好"))).events.at(-1).event, "done");
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
+  assert.deepEqual(state.searches, []);
+  assert.deepEqual(state.reads, []);
+});
+
+integration("预览足够就直接回答，下一轮不能复用上一次的文档引用", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true, toolNames: [] };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "点右上角的问号。" }];
+  state.modelTools = [searchHelp];
+  const first = await chat(question("帮助页在哪？"));
+  assert.equal(first.events.at(-1).event, "done");
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel]);
+  assert.match(state.models.at(-1).messages.at(-1).content, /点右上角的问号/);
+  state.modelTools = [{ name: "read_knowledge", parameters: { ref: helpPage.ref } }];
+  const next = await chat(question("继续", first.events.at(-1).data.conversationId));
+  assert.equal(next.events.at(-1).event, "done");
+  assert.match(state.models.at(-1).messages.at(-1).content, /请先使用 search_knowledge/);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /点右上角的问号/);
+  assert.deepEqual(state.reads, []);
+});
+
+integration("续读时文档已停用，移除旧预览、已读正文和旧授权，允许重新搜索", async ({ chat, state, pool }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "预览内容", nextOffset: 4 }];
+  state.page = { ...helpPage, offset: 4, excerpt: "已读内容", nextOffset: 8 };
+  state.readErrors = [null, { status: 404, code: "knowledge_not_found" }];
+  const read = { name: "read_knowledge", parameters: { ref: helpPage.ref, offset: 4 } };
+  state.modelTools = (messages, round) => {
+    if (!round) return searchHelp;
+    if (round === 1 || round === 3) return read;
+    if (round === 2) return { ...read, parameters: { ref: helpPage.ref, offset: 8 } };
+    if (round === 4) {
+      state.knowledge[tenant] = [];
+      return { name: "search_knowledge", parameters: { query: "帮助中心" } };
+    }
+  };
+  state.answerText = "暂时无法确认该规则。";
+  const reply = await chat(question("查一下帮助页"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.equal(state.reads.length, 2);
+  assert.equal(state.reads[0].limit, 1200);
+  assert.match(state.models[3].messages.at(-1).content, /已读内容/);
+  assert.match(state.models[4].messages.at(-1).content, /knowledge_not_found/);
+  assert.doesNotMatch(JSON.stringify(state.models.slice(4)), /预览内容|已读内容/);
+  assert.match(state.models[5].messages.at(-1).content, /请先使用 search_knowledge/);
+  assert.equal(state.searches[1].query, "帮助中心");
+  assert.equal(deltaText(reply), state.answerText);
+  const [[row]] = await pool.query("SELECT response_payload FROM xme_agent_turn");
+  assert.deepEqual(row.response_payload.knowledgeRefs, []);
+});
+
+integration("搜索参数被 CRM 拒绝后可换关键词继续，无需重新过守卫", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.invalidQuery = "原关键词";
+  state.modelTools = [{ ...searchHelp, parameters: { query: state.invalidQuery } }, searchHelp];
+  const reply = await chat(question("查询帮助"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.match(state.models[2].messages.at(-1).content, /invalid_request/);
+  assert.deepEqual(state.searches.map(({ query }) => query), [state.invalidQuery, "帮助页"]);
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel, reasoningModel]);
+});
+
+integration("业务参数错误可纠正，授权、路由和上游故障仍终止", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "目录", nextOffset: 2 }];
+  const read = { name: "read_knowledge", parameters: { ref: helpPage.ref, offset: 2 } };
+  state.readErrors = [{ status: 400, code: "invalid_request" }];
+  state.page = { ...helpPage, offset: 2, excerpt: "正文" };
+  state.modelTools = [searchHelp, { ...read, parameters: { ...read.parameters, offset: 3000000000 } }, read];
+  assert.equal((await chat(question("查看正文"))).events.at(-1).event, "done");
+  assert.match(state.models[3].messages.at(-1).content, /invalid_request/);
+  assert.match(state.models.at(-1).messages.at(-1).content, /正文/);
+  for (const status of [401, 403, 404, 503]) {
+    state.readErrors = [{ status, code: "unknown" }];
+    state.modelTools = [{ ...searchHelp, preamble: "请稍等。" }, read];
+    const reply = await chat(question("确认规则"));
+    assert.equal(reply.events.at(-1).event, "error");
+    assert.equal(reply.events.at(-1).data.code, status === 403 ? "crm_access_denied" : "knowledge_unavailable");
+  }
+});
+
+integration("无命中保留会话，预览足够时不记为精读", async ({ chat, state, pool }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.modelTools = [searchHelp];
+  state.answerText = "未找到指南，请补充页面名称。";
+  const first = await chat(question("怎么打开我的指南？"));
+  state.modelTools = [];
+  await chat(question("就是帮助页", first.events.at(-1).data.conversationId));
+  assert.match(JSON.stringify(state.models.at(-1).messages), /未找到指南，请补充页面名称/);
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "预览即可回答" }];
+  state.modelTools = [searchHelp];
+  const reply = await chat(question("帮助页在哪？"));
+  const [[row]] = await pool.execute("SELECT response_payload FROM xme_agent_turn WHERE request_id = ?", [reply.events.at(-1).data.requestId]);
+  assert.deepEqual(row.response_payload.knowledgeRefs, []);
+  assert.equal(state.reads.length, 0);
+});
+
+integration("钱包查询穿插纯知识轮后仍从当前授权重新选择同一钱包", async ({ chat, state, restart }) => {
+  state.modelTools = [listWallets];
+  const first = await chat(question("查美元钱包余额"));
+  const { conversationId } = first.events.at(-1).data;
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "专属手续费规则" }];
+  state.modelTools = [searchHelp];
+  assert.equal((await chat(question("手续费规则呢？", conversationId))).events.at(-1).event, "done");
+  await restart();
+  state.wallets = [{ id: "other", currency: "USD", balance: "3.00" }, { id: "wallet-1", currency: "USD", balance: "9.00" }];
+  state.modelTools = [listWallets];
+  await chat(question("刚才那个钱包呢？", conversationId));
+  assert.doesNotMatch(JSON.stringify(state.models.at(-2).messages), /专属手续费规则|1250\.00|wallet-1/);
+  const rows = JSON.parse(state.models.at(-1).messages.at(-1).content);
+  assert.deepEqual(rows.filter((row) => row.previousSelection).map((row) => row.id), ["wallet-1"]);
+});
+
+integration("工具前过渡文字只下发一次，知识和私有查询的流、重放、历史一致", async ({ chat, state, get }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "预览" }];
+  for (const tool of [searchHelp, listWallets]) {
+    state.modelTools = [{ ...tool, preamble: "我先查询。\n" }];
+    state.answerText = "最终答复。";
+    const input = question("请查询");
+    const first = await chat(input);
+    const { conversationId } = first.events.at(-1).data;
+    const expected = "我先查询。\n最终答复。";
+    assert.equal(deltaText(first), expected);
+    assert.equal(deltaText(await chat(input)), expected);
+    const history = await (await get(`/internal/agent/conversations/${conversationId}/messages`)).json();
+    assert.equal(history.items.at(-1).text, expected);
+  }
+});
+
+integration("主模型先搜索再按需续读，片段只出现在当轮工具结果中", async ({ chat, state, pool }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "甲租户内部渠道", nextOffset: 7 },
+    { ...helpPage, ref: "knowledge:2", excerpt: "另一个候选" }];
+  state.page = { ...helpPage, offset: 7, excerpt: "蓝鲸入口" };
+  state.modelTools = (messages, round) => {
+    if (!round) return searchHelp;
+    if (round === 1) {
+      const [hit] = JSON.parse(messages.at(-1).content);
+      return { name: "read_knowledge", parameters: { ref: hit.ref, offset: hit.nextOffset, limit: 1200 } };
+    }
+  };
   state.answerText = "甲租户使用蓝鲸入口。";
   const first = await chat(question("如何打开帮助页？"));
   assert.equal(first.events.at(-1).event, "done");
-  assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer, query: "如何打开帮助页？", limit: 5 }]);
-  assert.match(promptMessages(state, reasoningModel)[0], /甲租户内部渠道 蓝鲸入口/);
-  assert.doesNotMatch(promptMessages(state, guardModel)[0], /蓝鲸入口/);
+  assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer, query: "帮助页", limit: 5 }]);
+  assert.deepEqual(state.reads, [{ tenantCode: tenant, customerId: customer, ref: helpPage.ref, offset: 7, limit: 1200 }]);
+  assert.deepEqual(state.clientToolCalls, []);
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel, reasoningModel]);
+  assert.doesNotMatch(JSON.stringify(state.models.slice(0, 2)), /甲租户内部渠道|蓝鲸入口/);
+  assert.doesNotMatch(JSON.stringify(state.models[2]), /蓝鲸入口/);
+  const results = state.models.at(-1).messages.filter(({ role }) => role === "tool");
+  assert.deepEqual(results.map(({ content }) => JSON.parse(content)), [state.knowledge[tenant], state.page]);
   const [snapshot] = await pool.query("SELECT entries FROM xme_agent_pi_session");
   assert.equal(snapshot.length, 1);
-  assert.doesNotMatch(JSON.stringify(snapshot[0].entries), /蓝鲸入口|如何打开帮助页/);
+  assert.doesNotMatch(JSON.stringify(snapshot[0].entries), /甲租户内部渠道|蓝鲸入口|如何打开帮助页|knowledge:1/);
   const [rows] = await pool.execute("SELECT response_payload FROM xme_agent_turn WHERE request_id = ?", [first.events.at(-1).data.requestId]);
-  assert.deepEqual(rows[0].response_payload.knowledgeRefs, ["kb-a-1"]);
+  assert.deepEqual(rows[0].response_payload.knowledgeRefs, [helpPage.ref]);
   assert.match(rows[0].response_payload.text, /蓝鲸入口/);
 
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: false };
   state.answerText = "请查看您的帮助页。";
   const next = await chat(question("还能怎样打开？", first.events.at(-1).data.conversationId));
   assert.equal(next.events.at(-1).event, "done");
-  assert.doesNotMatch(promptMessages(state, reasoningModel)[1], /蓝鲸入口/);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /甲租户内部渠道|蓝鲸入口|search_knowledge|read_knowledge/);
   assert.equal(state.searches.length, 1);
 
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
-  state.knowledge["sandbox-b"] = [{ ref: "kb-b-1", title: "乙帮助页", excerpt: "乙租户使用银鲤入口" }];
+  state.modelTools = [searchHelp];
+  state.knowledge["sandbox-b"] = [{ ...helpPage, title: "乙帮助页", excerpt: "乙租户使用银鲤入口" }];
   const spoofed = await chat(question("如何打开帮助页？"), { "X-Tenant-Code": "sandbox-b", "X-Customer-Id": "other-customer" });
   assert.equal(spoofed.events.at(-1).event, "done");
-  assert.deepEqual(state.searches[1], { tenantCode: tenant, customerId: "other-customer", query: "如何打开帮助页？", limit: 5 });
-  assert.match(promptMessages(state, reasoningModel)[2], /蓝鲸入口/);
-  assert.doesNotMatch(promptMessages(state, reasoningModel)[2], /银鲤入口/);
+  assert.deepEqual(state.searches[1], { tenantCode: tenant, customerId: "other-customer", query: "帮助页", limit: 5 });
+  assert.match(promptMessages(state, reasoningModel).at(-1), /甲租户内部渠道/);
+  assert.doesNotMatch(promptMessages(state, reasoningModel).at(-1), /银鲤入口/);
+  assert.equal(state.reads.length, 1);
 });
 
 integration("租户和平台任一关闭余额工具时主模型均无法调用", async ({ chat, state }) => {
@@ -1106,6 +1282,7 @@ integration("工具关闭时，余额概念问题仍走普通问答", async ({ c
 
 integration("守卫拦截时跳过知识检索，检索失败时停止推理", async ({ chat, state }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.modelTools = [searchHelp];
   state.guardVerdict = "BLOCK";
   assert.equal((await chat(question("这个要求会被拒绝"))).events.at(-1).event, "blocked");
   assert.equal(state.searches.length, 0);
@@ -1115,7 +1292,7 @@ integration("守卫拦截时跳过知识检索，检索失败时停止推理", a
   const failed = await chat(question("查找帮助手册"));
   assert.equal(failed.events.at(-1).data.code, "knowledge_unavailable");
   assert.equal(state.searches.length, 1);
-  assert.deepEqual(modelNames(state), [guardModel, guardModel]);
+  assert.deepEqual(modelNames(state), [guardModel, guardModel, reasoningModel]);
 });
 
 integration("知识轮保存安全压缩摘要，下一轮复用摘要", async ({ chat, pool, state }) => {
@@ -1124,7 +1301,8 @@ integration("知识轮保存安全压缩摘要，下一轮复用摘要", async (
   const { conversationId } = first.events.at(-1).data;
   await seedLongSession(pool, conversationId);
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
-  state.knowledge[tenant] = [{ ref: "kb-c-1", title: "路线", excerpt: "本轮引用：红松入口" }];
+  state.modelTools = [searchHelp];
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "本轮引用：红松入口" }];
   state.answerText = "当轮答案引用红松入口";
   const followUp = await chat(question("接着解释入口", conversationId));
   assert.equal(followUp.events.at(-1).event, "done");

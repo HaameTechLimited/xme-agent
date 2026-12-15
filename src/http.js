@@ -57,7 +57,8 @@ function send(response, event, data) {
 
 function sendTurn(response, turn) {
   const { text = "", code } = turn.result ?? {};
-  if (text && turn.status !== "blocked" && !turn.streamed) send(response, "delta", { text });
+  const remaining = text.slice(turn.streamedLength ?? 0);
+  if (remaining && turn.status !== "blocked") send(response, "delta", { text: remaining });
   const event = turn.status === "completed" ? "done" : turn.status === "failed" ? "error" : turn.status;
   send(response, event, { requestId: turn.id, conversationId: turn.conversationId, status: turn.status,
     ...(turn.status === "blocked" ? { message: text } : {}), ...(code ? { code } : {}) });

@@ -1,19 +1,19 @@
 import { createModelRun, textOf } from "./models.js";
 import { openPiSession, previousQuery } from "./pi-session.js";
-import { addKnowledge, addPreviousQuery, answerPrompt } from "./prompts.js";
+import { addPreviousQuery, answerPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log } from "./logging.js";
 
-async function generate({ question, entries, modelRun, router, config, signal, onDelta, tools, knowledge, saveCheckpoint }) {
+async function generate({ question, entries, modelRun, router, config, signal, onDelta, onToolCall, tools, saveCheckpoint }) {
   const pi = await openPiSession({
     modelRun,
     modelRuntime: await router.sessionRuntime(),
     entries,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
-    prepareReasoning: (context) => addPreviousQuery(addKnowledge(context, knowledge), tools.previousQuery),
-    restricted: () => tools.usesPrivateData || knowledge.length > 0,
+    prepareReasoning: (context) => addPreviousQuery(tools.knowledge.prepare(context), tools.previousQuery),
+    restricted: () => tools.usesPrivateData || tools.knowledge.used,
   });
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
@@ -23,7 +23,10 @@ async function generate({ question, entries, modelRun, router, config, signal, o
   };
   let message;
   const unsubscribe = session.subscribe((event) => {
-    if (event.type === "message_end" && event.message.role === "assistant") message = event.message;
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      message = event.message;
+      if (message.content.some(({ type }) => type === "toolCall")) onToolCall();
+    }
     if (!tools.usesPrivateData && event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       onDelta(event.assistantMessageEvent.delta);
     }
@@ -43,8 +46,8 @@ async function generate({ question, entries, modelRun, router, config, signal, o
     return {
       text,
       references: tools.references,
-      knowledgeRefs: knowledge.map(({ ref }) => ref),
-      sessionEntries: pi.snapshot(knowledge.length && !tools.usesPrivateData ? undefined : tools.query),
+      knowledgeRefs: tools.knowledge.refs,
+      sessionEntries: pi.snapshot(tools.query),
     };
   } finally {
     saveCheckpoint(pi.checkpoint);
@@ -96,6 +99,7 @@ export function createTurnService({ store, upstreams, router }) {
 
     async run(subject, { turn, config }, signal, onDelta) {
       let emitted = "";
+      let preambleLength = 0;
       let status = "completed";
       let result;
       let checkpoint;
@@ -108,16 +112,17 @@ export function createTurnService({ store, upstreams, router }) {
           status = "blocked";
           result = { text: "这条请求无法处理，请换个问题。" };
         } else {
-          const fetchTool = (name, args, scopedSignal) => upstreams.clientTool(subject, name, args, scopedSignal);
-          const [entries, knowledge] = await Promise.all([
-            store.piSession(turn.conversationId),
-            config.tenant.knowledgeEnabled ? upstreams.searchKnowledge(subject, question, signal) : [],
-          ]);
-          const tools = createTurnTools({ config, fetchTool, signal, question,
-            conversationId: turn.conversationId, previous: previousQuery(entries) });
+          const entries = await store.piSession(turn.conversationId);
+          const tools = createTurnTools({
+            config, signal, question, conversationId: turn.conversationId, previous: previousQuery(entries),
+            fetchTool: (name, args, sig) => upstreams.clientTool(subject, name, args, sig),
+            searchKnowledge: (query, sig) => upstreams.searchKnowledge(subject, query, sig),
+            readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
+          });
           result = await generate({
-            question, modelRun, router, config, signal, entries, tools, knowledge,
+            question, modelRun, router, config, signal, entries, tools,
             saveCheckpoint: (entries) => { checkpoint = entries; },
+            onToolCall() { preambleLength = emitted.length; },
             onDelta(delta) {
               if (signal.aborted) return;
               emitted += delta;
@@ -126,21 +131,22 @@ export function createTurnService({ store, upstreams, router }) {
           });
           signal.throwIfAborted();
           await verifyStored(subject, result, signal);
+          // 历史保留已推送的原文，私有查询在复核通过后补发尚未发送的最终答复。
+          result.text = emitted.length > preambleLength ? emitted : emitted + result.text;
         }
       } catch (error) {
         if (!(error instanceof RequestError) && !signal.aborted) {
           log.error({ event: "turn.failed", ...failureFields(error) }, "Unexpected turn failure");
         }
-        status = emitted || signal.aborted ? "interrupted" : "failed";
+        status = emitted.length > preambleLength || signal.aborted ? "interrupted" : "failed";
         result = { text: emitted, code: signal.aborted ? "request_interrupted" : errorCode(error) };
       }
       const { sessionEntries = checkpoint, ...reply } = result;
       const configVersions = { platform: config.platform.version, tenant: config.tenant.version };
       if (!await store.finish(turn, status, { ...reply, configVersions }, sessionEntries)) {
-        return { ...turn, status: "interrupted", result: { code: "request_interrupted" }, streamed: emitted.length > 0 };
+        return { ...turn, status: "interrupted", result: { code: "request_interrupted" } };
       }
-      const streamed = emitted.length > 0 && !reply.references?.length;
-      return { ...turn, status, result: reply, streamed };
+      return { ...turn, status, result: reply, streamedLength: emitted.length };
     },
 
     async history(subject, conversationId, signal, before) {

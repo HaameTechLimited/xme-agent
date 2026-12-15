@@ -6,8 +6,36 @@ const TRADING = "get_trading_accounts";
 const WALLETS = "get_wallets";
 const filters = new Map(clientTools.map(({ name, parameters }) => [name, parameters.properties]));
 
+// 仅供 Agent 使用，独立于对外 MCP 工具清单和客户账户授权。
+const knowledgeTools = [
+  {
+    name: "search_knowledge", label: "搜索知识库",
+    description: "每次用一个简短业务词查文档和问答，最多返回 5 条预览。不要用空格拼多个词。未命中可换同义词，预览够用就直接回答。",
+    parameters: {
+      type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 120, pattern: "\\S" } },
+      required: ["query"], additionalProperties: false,
+    },
+  },
+  {
+    name: "read_knowledge", label: "读取知识库",
+    description: "用本轮搜索命中的 ref 读取正文。字符偏移 offset 从 0 开始，可减小 offset 回读前文，向后续读用 nextOffset，null 表示已到末尾。每次最多 1200 字符。",
+    parameters: {
+      type: "object", properties: {
+        ref: { type: "string" },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 1200 },
+      },
+      required: ["ref"], additionalProperties: false,
+    },
+  },
+];
+
 export function isClientTool(name) {
   return filters.has(name);
+}
+
+export function isKnownTool(name) {
+  return isClientTool(name) || knowledgeTools.some((tool) => tool.name === name);
 }
 
 // Only catalog-defined filter names may appear in diagnostics.
@@ -131,19 +159,72 @@ function modelData(name, parameters, data) {
   return data;
 }
 
-export function createTurnTools({ config, fetchTool, signal, previous, conversationId, question = "" }) {
+function createKnowledgeContext(searchKnowledge, readKnowledge) {
+  const candidates = new Set();
+  const reads = new Set();
+  const results = [];
+  const content = (data) => [{ type: "text", text: JSON.stringify(data) }];
+  const error = (code, message) => ({ content: content({ error: code, message }), details: {} });
+
+  return {
+    get used() { return results.length > 0; },
+    get refs() { return [...reads]; },
+    async execute(name, { query, ref, offset = 0, limit = 1200 }, signal) {
+      const search = name === "search_knowledge";
+      if (!search && !candidates.has(ref)) {
+        return error("invalid_ref", "请先使用 search_knowledge 搜索，并使用本轮返回的 ref。");
+      }
+      const result = search ? await searchKnowledge(query.trim(), signal) : await readKnowledge({ ref, offset, limit }, signal);
+      if (result.error === "invalid_request") return error(result.error, "请修正关键词或读取范围后重试。");
+      if (result.error === "knowledge_not_found") {
+        candidates.delete(ref);
+        reads.delete(ref);
+        // 失效和起点越界共用 404。撤回该条目的所有旧片段，重新搜索才能读取。
+        for (const [i, prior] of results.entries()) {
+          if (Array.isArray(prior)) results[i] = prior.filter((hit) => hit.ref !== ref);
+          else if (prior.ref === ref) results[i] = result;
+        }
+        return error(result.error, "条目不可用或已超出正文范围，请重新搜索，勿沿用旧内容。");
+      }
+      if (search) {
+        if (!result.length) return { content: content([]), details: {} };
+        for (const hit of result) candidates.add(hit.ref);
+      } else {
+        reads.add(ref);
+      }
+      // Pi 会话只持有占位，实际片段仅在本轮推理时填入，避免进入压缩摘要。
+      const knowledgeIndex = results.push(result) - 1;
+      return { content: content({ temporary: true }), details: { knowledgeIndex } };
+    },
+    prepare(context) {
+      if (!results.length) return context;
+      const messages = context.messages.map((message) => {
+        const index = message.details?.knowledgeIndex;
+        if (message.role !== "toolResult" || index == null) return message;
+        return { ...message, content: content(results[index]) };
+      });
+      return { ...context, messages };
+    },
+  };
+}
+
+export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowledge, signal, previous, conversationId, question = "" }) {
   const enabled = (name) => [config.platform, config.tenant].every(({ toolNames }) => toolNames?.includes(name) ?? true);
   const context = createQueryContext({ previous, conversationId, question, enabled });
   const references = new Map();
+  const knowledge = createKnowledgeContext(searchKnowledge, readKnowledge);
   let failure;
   let usedPrivateData = false;
-  const definitions = clientTools.filter(({ name }) => enabled(name)).map((tool) => ({
+  const available = clientTools.filter(({ name }) => enabled(name));
+  if (config.tenant.knowledgeEnabled) available.push(...knowledgeTools);
+  const definitions = available.map((tool) => ({
     ...tool,
     async execute(_callId, args, toolSignal) {
-      usedPrivateData = true;
       const parameters = Object.fromEntries(Object.entries(args).filter(([, value]) => value != null));
       try {
         const scopedSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
+        if (!isClientTool(tool.name)) return await knowledge.execute(tool.name, parameters, scopedSignal);
+        usedPrivateData = true;
         const data = await fetchTool(tool.name, parameters, scopedSignal);
         if (tool.name === TRADING && parameters.accountRef && data?.accountRef !== parameters.accountRef) {
           throw new RequestError(403, "account_access_denied");
@@ -168,6 +249,7 @@ export function createTurnTools({ config, fetchTool, signal, previous, conversat
     previousQuery: context.hint,
     get query() { return context.query; },
     get usesPrivateData() { return usedPrivateData; },
+    knowledge,
     get failure() { return failure; },
     get references() { return [...references.values()]; },
   };

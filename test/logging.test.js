@@ -150,7 +150,9 @@ test("internal requests propagate the trace and exclude tool query and knowledge
     if (url.pathname.endsWith("/runtime")) return Response.json({ enabled: true, version: "1", systemPrompt: "",
       guardRules: "private-policy", guardModel: "owner/guard", reasoningModel: "owner/model",
       limits: { perMinute: 3, perDay: 5 }, credit: { available: "1", periodId: "period" } });
-    if (url.pathname.endsWith("/search")) return Response.json([{ title: "private-title", excerpt: "private-text", ref: "private-ref" }]);
+    const passage = { title: "private-title", excerpt: "private-text", ref: "knowledge:1", offset: 0, nextOffset: null };
+    if (url.pathname.endsWith("/search")) return Response.json([passage]);
+    if (url.pathname.endsWith("/read")) return Response.json(passage);
     if (url.pathname.endsWith("/get_trading_details")) return Response.json({ rows: [] });
     return new Response("private-response", { status: 503 });
   });
@@ -158,6 +160,7 @@ test("internal requests propagate the trace and exclude tool query and knowledge
     const subject = { customerId: "private-customer" };
     await api.settings(subject);
     await api.searchKnowledge(subject, "private-question");
+    await api.readKnowledge(subject, { ref: "knowledge:1", offset: 0, limit: 1200 });
     await api.clientTool(subject, "get_trading_details", { type: "history", accountId: "private-account" });
     await assert.rejects(api.clientTool(subject, "get_payment_orders", { orderId: "private-order", type: "private-type" }),
       { code: "crm_unavailable" });
@@ -169,5 +172,7 @@ test("internal requests propagate the trace and exclude tool query and knowledge
   assert.equal(events.find((item) => item.event === "tool.filters").query_type, "history");
   assert.equal(events.find((item) => item.event === "tool.completed").result_count, 0);
   assert.match(events.find((item) => item.event === "knowledge.references").ref_hashes[0], /^[a-f0-9]{16}$/);
+  assert.equal(events.find((item) => item.event === "knowledge.read").hits, 1);
+  assert.doesNotMatch(lines.join(""), /knowledge:1/);
   assert.doesNotMatch(lines.join(""), /private-/);
 });
