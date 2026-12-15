@@ -90,7 +90,6 @@ function failureReason(message, timedOut, httpStatus, guard) {
   if (message.stopReason === "aborted") return "request_aborted";
   if (httpStatus === 429) return "provider_rate_limited";
   if (httpStatus === 401 || httpStatus === 403) return "provider_auth_failed";
-  if (message.stopReason === "length" || message.rawStopReason === "length") return "output_truncated";
   if (message.rawStopReason === "content_filter") return "provider_content_filter";
   if (message.rawStopReason === "network_error" ||
       /\b(ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|fetch failed|connection error)\b/i.test(message.errorMessage ?? "")) {
@@ -177,28 +176,32 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     const latencyMs = Math.round(performance.now() - startedAt);
     captureGeneration(message.responseId);
     const { usage } = message;
-    const usable = stage === "guard" ? ["ALLOW", "BLOCK"].includes(textOf(message).trim())
-      : Boolean(textOf(message).trim() || message.content.some(({ type }) => type === "toolCall"));
+    const text = textOf(message).trim();
+    const truncated = message.stopReason === "length" || message.rawStopReason === "length";
+    const usable = guard ? message.stopReason === "stop" && ["ALLOW", "BLOCK"].includes(text)
+      : Boolean(text || message.content.some(({ type }) => type === "toolCall"));
+    const failed = message.stopReason === "error" || truncated || !usable;
+    const failureCode = guard ? "guard_unavailable" : "model_unavailable";
     const receipt = {
       latencyMs,
-      outcome: message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" || !usable ? "failed" : "completed",
+      outcome: message.stopReason === "aborted" ? "aborted" : failed ? "failed" : "completed",
       generationId, ...counts,
       amountUsd: usage?.cost.totalFromProvider === true && validCost(usage.cost.total) ? decimalCost(usage.cost.total) : null,
     };
     recordTokens(counts);
-    const finish = message.rawStopReason ?? message.stopReason;
+    const finish = truncated ? "length" : message.rawStopReason ?? message.stopReason;
     const fields = { ...attemptFields, duration_ms: latencyMs, status: receipt.outcome, http_status: httpStatus,
       finish_reason: finishReasons.has(finish) ? finish : "unknown",
       input_tokens: counts.inputTokens, output_tokens: counts.outputTokens, reasoning_tokens: counts.reasoningTokens,
       cache_read_tokens: counts.cacheReadTokens, cache_write_tokens: counts.cacheWriteTokens, amount_usd: receipt.amountUsd };
     if (receipt.outcome !== "completed") {
-      const reason = failureReason(message, timeout.aborted, httpStatus, guard);
+      const reason = truncated ? "output_truncated" : failureReason(message, timeout.aborted, httpStatus, guard);
       const level = reason === "request_aborted" ? "warn" : "error";
       log[level]({ ...fields, event: guard ? "guard.failed" : "model.failed", timeout: timeout.aborted,
         failure_reason: reason,
-        error_code: requestError?.code ?? (guard ? "guard_unavailable" : "model_unavailable") }, "Model call failed");
+        error_code: requestError?.code ?? failureCode }, "Model call failed");
     } else if (guard) {
-      log.info({ ...fields, event: "guard.completed", verdict: textOf(message).trim() }, "Guard decision");
+      log.info({ ...fields, event: "guard.completed", verdict: text }, "Guard decision");
     } else {
       const selected = message.content.filter(({ type }) => type === "toolCall")
         .map(({ name }) => isKnownTool(name) ? name : "unknown");
@@ -214,6 +217,8 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
       throw error;
     }
     if (requestError) throw requestError;
+    // 截断也会产生费用。结算后中止，避免 Pi 继续执行不完整的工具调用或保存半截回答。
+    if (truncated || (guard && !usable)) throw new RequestError(503, failureCode);
     return message;
   }
 
@@ -226,14 +231,8 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
         systemPrompt: settings.platform.guardRules,
         messages: [{ role: "user", content: question, timestamp: Date.now() }],
       });
-      const message = await attempt(guardModel, context, "guard", () => {}, signal, 16);
-      if (message.stopReason === "error" || message.stopReason === "aborted") {
-        throw new RequestError(503, "guard_unavailable");
-      }
-      const verdict = textOf(message).trim();
-      if (verdict === "ALLOW") return true;
-      if (verdict === "BLOCK") return false;
-      throw new RequestError(503, "guard_unavailable");
+      const message = await attempt(guardModel, context, "guard", () => {}, signal, 64);
+      return textOf(message).trim() === "ALLOW";
     },
 
     stream(context, options, stage) {

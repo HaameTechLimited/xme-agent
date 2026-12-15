@@ -61,14 +61,15 @@ function json(response, body, status = 200) {
 }
 
 function stream(response, id, model, delta, { tools = false, cost = 0.001, truncated = false,
-  inputTokens = 10, outputTokens = 5, cacheReadTokens, cacheWriteTokens, reasoningTokens, finishReason } = {}) {
+  inputTokens = 10, outputTokens = 5, cacheReadTokens, cacheWriteTokens, reasoningTokens, finishReason, nativeFinishReason } = {}) {
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const push = (choices, usage) => response.write(`data: ${JSON.stringify({
     id, model, object: "chat.completion.chunk", choices, usage,
   })}\n\n`);
   push([{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }]);
   if (truncated) return response.end("data: broken-json\n\n");
-  push([{ index: 0, delta: {}, finish_reason: finishReason ?? (tools ? "tool_calls" : "stop") }]);
+  push([{ index: 0, delta: {}, finish_reason: finishReason ?? (tools ? "tool_calls" : "stop"),
+    native_finish_reason: nativeFinishReason }]);
   push([], { prompt_tokens: inputTokens, completion_tokens: outputTokens, total_tokens: inputTokens + outputTokens,
     prompt_tokens_details: { cached_tokens: cacheReadTokens, cache_write_tokens: cacheWriteTokens },
     completion_tokens_details: { reasoning_tokens: reasoningTokens }, cost, is_byok: false });
@@ -218,7 +219,7 @@ async function fixture(t) {
           }
           return stream(response, generation, body.model, {
             content: selected.preamble, tool_calls: toolCalls, reasoning_details: [{ ...toolSignature, id }],
-          }, { tools: true });
+          }, { tools: true, ...state.toolUsage });
         }
         return stream(response, generation, body.model, {
           content: state.answerText ?? "这是只读查询说明。", reasoning_details: [answerSignature],
@@ -286,6 +287,8 @@ test("守卫截断、非法枚举、空结果及上游异常可区分，SSE 仍�
   const logs = captureTrace(t);
   for (const [answer, finishReason, httpStatus, reason] of [
     ["private-partial", "length", 200, "output_truncated"],
+    ["ALLOW", "length", 200, "output_truncated"],
+    ["BLOCK", "length", 200, "output_truncated"],
     ["PASS", "stop", 200, "invalid_verdict"],
     ["", "stop", 200, "empty_response"],
     ["", null, 429, "provider_rate_limited"],
@@ -297,23 +300,77 @@ test("守卫截断、非法枚举、空结果及上游异常可区分，SSE 仍�
   ]) {
     logs.length = 0;
     state.guardVerdict = answer;
-    state.guardUsage = { finishReason, outputTokens: 16 };
+    state.guardUsage = { finishReason, outputTokens: 64, nativeFinishReason: finishReason === "length" ? "max_tokens" : undefined };
     state.guardStatus = httpStatus === 200 ? null : httpStatus;
     const reply = await chat(question("private-question"));
     assert.equal(reply.events.at(-1).data.code, "guard_unavailable");
     const failed = logs.find((item) => item.event === "guard.failed");
     assert.equal(failed.failure_reason, reason);
     assert.equal(failed.http_status, httpStatus);
-    assert.equal(failed.max_output_tokens, 16);
+    assert.equal(failed.max_output_tokens, 64);
+    assert.equal(state.models.at(-1).max_completion_tokens, 64);
     assert.equal(failed.context_messages, 1);
     assert.equal(failed.history_messages, 0);
     if (finishReason) {
       assert.equal(failed.finish_reason, finishReason);
-      assert.equal(failed.output_tokens, 16);
+      assert.equal(failed.output_tokens, 64);
     }
     assert.equal(logs.at(-1).guard_calls, 1);
     assert.equal(logs.at(-1).reasoning_calls, 0);
   }
+});
+
+test("主模型截断时保留已发送片段，标记中断且只按实际回执扣费一次", async (t) => {
+  const { chat, get, state, runtime } = await fixture(t);
+  const logs = captureTrace(t);
+  const input = question("介绍操作步骤");
+  state.answerText = "第一步打开";
+  state.answerUsage = { finishReason: "length", nativeFinishReason: "MAX_TOKENS", outputTokens: 800 };
+  const reply = await chat(input);
+  const end = reply.events.at(-1);
+  assert.equal(end.event, "interrupted");
+  assert.equal(end.data.code, "model_unavailable");
+  assert.equal(deltaText(reply), state.answerText);
+  const failure = logs.find(({ event }) => event === "model.failed");
+  assert.equal(failure.failure_reason, "output_truncated");
+  assert.equal(failure.finish_reason, "length");
+  const { conversationId } = end.data;
+  assert.equal(await runtime.store.piSession(conversationId), undefined);
+  const history = await (await get(`/internal/agent/conversations/${conversationId}/messages`)).json();
+  assert.equal(history.items.at(-1).status, "interrupted");
+  assert.equal(history.items.at(-1).text, state.answerText);
+  assert.deepEqual((await chat(input)).events, reply.events);
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
+  assert.equal(state.chargeCalls.length, 2);
+  const receipt = (await runtime.store.usageEvents()).at(-1);
+  assert.equal(receipt.outcome, "failed");
+  assert.equal(receipt.outputTokens, 800);
+  assert.equal(Number(receipt.amountUsd), 0.001);
+});
+
+integration("私有回答截断时不下发未复核文字，也不污染上一轮快照", async ({ chat, state, runtime }) => {
+  const initial = await chat(question("帮助页面在哪？"));
+  const { conversationId } = initial.events.at(-1).data;
+  const before = await runtime.store.piSession(conversationId);
+  state.modelTools = [listWallets];
+  state.answerText = "私有余额 1250.00";
+  state.answerUsage = { finishReason: "length", outputTokens: 800 };
+  const input = question("查询钱包余额", conversationId);
+  const reply = await chat(input);
+  assert.deepEqual(reply.events.map(({ event }) => event), ["error"]);
+  assert.equal(reply.events[0].data.code, "model_unavailable");
+  assert.deepEqual((await chat(input)).events, reply.events);
+  assert.deepEqual(await runtime.store.piSession(conversationId), before);
+  assert.equal(state.chargeCalls.length, 5);
+});
+
+integration("工具调用被截断时不执行工具或继续推理", async ({ chat, state }) => {
+  state.modelTools = [listAccounts];
+  state.toolUsage = { finishReason: "length", nativeFinishReason: "MAX_TOKENS" };
+  const reply = await chat(question("查询交易账户"));
+  assert.equal(reply.events.at(-1).event, "error");
+  assert.deepEqual(state.clientToolCalls, []);
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
 });
 
 test("模型限流、知识库失败及结算失败分别定位，未确认费用不计入汇总", async (t) => {
