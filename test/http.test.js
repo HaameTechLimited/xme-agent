@@ -101,6 +101,7 @@ async function fixture(t) {
   }
   const state = {
     crmToken: serviceSecret,
+    sessionIds: [],
     models: [], lookups: [], clientToolCalls: [], charges: new Map(), chargeCalls: [], available: 10, runtimeReads: 0, removeAfterFirstLookup: false,
     routerFailure: null, guardVerdict: "ALLOW", rejectChargeStage: null, waitOnGuard: null,
     tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], reads: [], saasPaths: [], usageEvents: [],
@@ -187,6 +188,7 @@ async function fixture(t) {
       if (url.pathname === "/api/v1/chat/completions") {
         const body = await requestJson(request);
         state.models.push(body);
+        state.sessionIds.push(request.headers["x-session-id"]);
         assert.equal(body.provider.allow_fallbacks, false);
         assert.equal(Object.hasOwn(body, "models"), false);
         assert.equal(Object.hasOwn(body, "temperature"), false);
@@ -620,6 +622,26 @@ integration("交易账户余额由主模型查询并结算，重送不重复扣�
   assert.equal((await chat({ ...input, message: "different" })).status, 409);
 });
 
+integration("仅主模型按会话发送亲和请求头，工具续跑和重启后追问复用同一个会话", async ({ chat, state, restart, runtime }) => {
+  state.modelTools = [listWallets];
+  const first = await chat(question("查钱包"));
+  const { conversationId } = first.events.at(-1).data;
+  await restart();
+  state.modelTools = [];
+  const followUp = await chat(question("这个钱包可以在哪查看？", conversationId));
+  assert.equal(followUp.events.at(-1).event, "done");
+  const entries = await runtime.store.piSession(conversationId);
+  const saved = entries.findLast(({ message }) => message?.role === "user").message;
+  assert.deepEqual(saved.content, [{ type: "text", text: "这个钱包可以在哪查看？" }]);
+  assert.doesNotMatch(JSON.stringify(entries), /上轮查询线索（JSON）/);
+  const other = await chat(question("另开对话"));
+  const otherId = other.events.at(-1).data.conversationId;
+  assert.notEqual(otherId, conversationId);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages.at(-1)), /get_wallets/);
+  assert.deepEqual(state.sessionIds, [undefined, conversationId, conversationId, undefined, conversationId, undefined, otherId]);
+  assert.doesNotMatch(JSON.stringify(state.models), /cache_control|prompt_cache_key/);
+});
+
 integration("私有追问只按本轮重新获取的账户列表选择，重启、重放和同尾号均可区分", async ({ chat, state, pool, restart }) => {
   state.modelTools = [listAccounts, accountDetail];
   state.answerText = "本轮专有回答 1250.00";
@@ -946,6 +968,9 @@ integration("Pi 原生自动压缩单独结算费用，摘要写入 MySQL 并供
     [followUp.events.at(-1).data.requestId]);
   const summaryRequests = state.models.filter(isSummaryRequest);
   assert(summaryRequests.length > 0);
+  state.models.forEach((body, i) => {
+    if (isSummaryRequest(body)) assert.equal(state.sessionIds[i], undefined);
+  });
   assert.deepEqual(attempts.map(({ stage }) => stage),
     ["guard", ...summaryRequests.map(() => "compaction"), "reasoning"]);
   assert(attempts.every(({ chargedAt }) => chargedAt));

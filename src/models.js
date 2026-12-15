@@ -35,9 +35,11 @@ export function createOpenRouter(baseUrl, apiKey) {
       };
     },
 
-    send(model, context, { stage, signal, maxTokens, captureGeneration, captureUsage, captureResponse }) {
+    send(model, context, { stage, conversationId, signal, maxTokens, captureGeneration, captureUsage, captureResponse }) {
       return streamSimple(model, context, {
         apiKey, signal, maxTokens, maxRetries: 0, cacheRetention: "none",
+        // Pi 在关闭显式缓存时不转发 sessionId，单独为主模型设置 OpenRouter 路由亲和。
+        headers: stage === "reasoning" ? { "x-session-id": conversationId } : undefined,
         onPayload: (payload) => ({
           ...payload,
           reasoning: stage === "guard" ? { enabled: false } : { effort: "low" },
@@ -150,6 +152,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     try {
       const upstream = router.send(model, context, {
         stage,
+        conversationId: turn.conversationId,
         signal: providerSignal,
         maxTokens,
         captureGeneration,
