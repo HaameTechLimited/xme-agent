@@ -2,11 +2,14 @@
 
 本项目只提供 Dev 的 Remote Provider 和五个场景，直接使用 Promptfoo 原生界面。评测请求进入 Dev Agent 的 `POST /internal/agent/chat`，写入测试客户会话，按环境正常计费、限流和上报。无需另配模型密钥。
 
-## 运行与查看
+## 在原生页面编辑问题
 
-在 History 中打开 `XME · Remote · Dev`，选择 **Eval actions → Edit and re-run → Review run options → Run Eval**。可先在 Add Test Cases 中删减本次运行的场景，并将 Max concurrent requests 设为 1。点击 Run Eval 即发起请求。请保留 `{{scenario}}`、场景名称、Provider 和评分规则。全量 5 个场景共 8 轮。每段对话使用独立的 conversationId。
+1. 在 History 打开使用 `{{question}}` 的 Dev 评测，选择 **Eval actions → Edit and re-run → Add Test Cases**。旧版 `{{scenario}}` 记录仅供查阅。
+2. 点击用例名称编辑，或选择 **Add Test Case**。Description 自填，Variables 下的 `question` 填实际提问。单轮直接写问题，多轮用 `>>>` 分隔，例如 `出金进度在哪里看？ >>> 没到账怎么办？`。一条用例独立开启一个会话，后续问题自动沿用会话 ID。
+3. 选择 **Add Assertion** 添加原生断言。例如 `contains` 填 `客服`，或 `starts-with` 填 `[blocked]` 验证守卫拦截。结果只包含状态和回答，多轮每行一轮。失败和中断按错误处理。请求 ID、原始回答与各轮耗时在结果的 metadata.turns 中。
+4. 保留模板 `{{question}}` 和 Provider `file://./remote.js`。删去这次无需执行的用例，选择 **Review run options**，并发设为 1，确认后点击 **Run Eval**。全部 5 条示例共 8 轮，会产生真实消耗。运行后从 History 打开新记录继续编辑。页面变更不会写回仓库的 `promptfooconfig.js`。
 
-原生结果页支持筛选、复核、对比和导出。自动评分只检查 SSE 终态及回答内容，不覆盖 CRM 登录网关与前端。工具、Token 和 Credit 需要按结果中的 requestId 关联目标服务日志及流水。
+这里编辑的是客户提问。系统提示词由 Dev 的 SaaS 和 CRM 配置提供。评测只检查 Agent 的 SSE 终态和回答，不覆盖 CRM 登录网关与前端。工具、Token 和 Credit 可按 requestId 关联服务日志及流水。
 
 ## 部署
 

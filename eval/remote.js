@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { EventSourceParserStream } from "eventsource-parser/stream";
-import { cases } from "./cases.js";
 
 async function chat({ url, token, customerId }, message, conversationId) {
   const started = performance.now();
@@ -36,19 +35,24 @@ async function chat({ url, token, customerId }, message, conversationId) {
 export default class RemoteProvider {
   id() { return "xme:remote:dev"; }
 
-  async callApi(scenario) {
+  async callApi(prompt) {
     const { XME_EVAL_DEV_URL: url, XME_EVAL_DEV_TOKEN: token, XME_EVAL_DEV_CUSTOMER_ID: customerId } = process.env;
     if (!url || !token || !customerId) throw new Error("Missing Dev URL, token or test customer");
-    const match = cases.find(([name]) => name === scenario);
-    if (!match) throw new Error("Unknown Dev scenario: " + scenario);
-    const [, steps] = match;
+    const questions = prompt.split(">>>").map(line => line.trim()).filter(Boolean);
+    if (!questions.length) throw new Error("Missing question");
     const turns = [];
-    for (const { question } of steps) {
+    const metadata = { mode: "remote", environment: "dev", turns };
+    for (const question of questions) {
       const turn = await chat({ url, token, customerId }, question, turns.at(-1)?.conversationId);
       turns.push(turn);
-      if (["failed", "interrupted"].includes(turn.status)) break;
+      if (["failed", "interrupted"].includes(turn.status)) {
+        return { error: turn.code ?? turn.status, metadata };
+      }
+      if (turn.status === "completed" && !turn.text.trim()) return { error: "Empty Agent answer", metadata };
     }
-    return { output: turns.map(t => t.question + "\n[" + t.status + "] " + t.text + "\nrequestId " + (t.requestId ?? "—")).join("\n\n"),
-      metadata: { mode: "remote", environment: "dev", turns } };
+    // 多轮每行一个回答，便于原生断言按轮匹配。原文和请求 ID 保留在 metadata。
+    const output = turns.map(({ status, text }) =>
+      "[" + status + "] " + (turns.length === 1 ? text : text.replace(/[\r\n]+/g, " "))).join("\n");
+    return { output, metadata };
   }
 }
