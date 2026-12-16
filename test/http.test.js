@@ -934,6 +934,16 @@ integration("同一轮工具续跑超出限额时拦截且不写模型账本", a
   assert.deepEqual(attempts.map(({ stage }) => stage), ["guard", "reasoning"]);
 });
 
+function assertConversationOnly(entries) {
+  assert.equal(entries[0].type, "session");
+  assert(!Object.hasOwn(entries[0], "cwd"));
+  assert(!entries.some(entry => entry.message?.role === "system"));
+  assert(!entries.some(entry => entry.systemMessage));
+  for (let i = 1; i < entries.length; i++) {
+    assert.equal(entries[i].parentId, i === 1 ? null : entries[i - 1].id);
+  }
+}
+
 integration("重启后恢复当前会话的 Pi 快照，新会话从当前问题开始", async ({ chat, get, pool, restart, state }) => {
   assert.equal((await get("/readyz")).status, 200);
   const initial = await chat(question("页面入口在哪里？"));
@@ -941,6 +951,7 @@ integration("重启后恢复当前会话的 Pi 快照，新会话从当前问题
   const { conversationId } = initial.events.at(-1).data;
   const [snapshots] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
   assert.equal(snapshots.length, 1);
+  assertConversationOnly(snapshots[0].entries);
   assert.match(JSON.stringify(snapshots[0].entries), /页面入口在哪里/);
 
   await restart();
@@ -951,7 +962,38 @@ integration("重启后恢复当前会话的 Pi 快照，新会话从当前问题
   assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /页面入口在哪里/);
 });
 
-async function seedLongSession(pool, conversationId, query) {
+integration("旧快照续聊只使用当前提示词与授权工具，受限轮次写回时去掉工作目录和旧工具声明", async ({ chat, pool, state }) => {
+  const initial = await chat(question("如何查看钱包？"));
+  const { conversationId } = initial.events.at(-1).data;
+  const read = async () => {
+    const [[row]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+    return row.entries;
+  };
+  const entries = await read();
+  entries[0].cwd = "/legacy/app";
+  const old = SessionManager.inMemory("/legacy/app", undefined, entries);
+  old.appendMessage({ role: "system", content: "", timestamp: 0,
+    sections: { cwd: "<cwd>\n/legacy/app\n</cwd>", preamble: "旧版平台指令" },
+    toolsAdded: state.models.at(-1).tools.map(tool => tool.function) });
+  await pool.execute("UPDATE xme_agent_pi_session SET entries = ? WHERE conversation_id = ?",
+    [JSON.stringify([old.getHeader(), ...old.getEntries()]), conversationId]);
+
+  state.tenantSettings[tenant] = { ...crmSettings, systemPrompt: "当前租户指令", toolNames: ["get_wallets"] };
+  state.modelTools = [listWallets];
+  const next = await chat(question("现在余额呢？", conversationId));
+  assert.equal(next.events.at(-1).event, "done");
+  for (const request of state.models.slice(-2)) {
+    assert.doesNotMatch(JSON.stringify(request), /<cwd>|\/legacy\/app|旧版平台指令/);
+    assert.match(request.messages[0].content, /当前租户指令/);
+    assert.match(JSON.stringify(request.messages), /如何查看钱包/);
+    assert.deepEqual(request.tools.map(tool => tool.function.name), ["get_wallets"]);
+  }
+  const saved = await read();
+  assertConversationOnly(saved);
+  assert.equal(saved.at(-1).data.tool, "get_wallets");
+});
+
+async function seedLongSession(pool, conversationId, tail) {
   const session = SessionManager.inMemory();
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   for (let index = 0; index < 10; index += 1) {
@@ -963,7 +1005,8 @@ async function seedLongSession(pool, conversationId, query) {
       usage: { input: 30000, output: 3100, cacheRead: 0, cacheWrite: 0, totalTokens: 33100, cost },
     });
   }
-  if (query) session.appendCustomEntry(query.customType, query.data);
+  if (tail?.type === "custom_message") session.appendCustomMessageEntry(tail.customType, tail.content, tail.display, tail.details);
+  else if (tail) session.appendCustomEntry(tail.customType, tail.data);
   await pool.execute("UPDATE xme_agent_pi_session SET entries = ? WHERE conversation_id = ?",
     [JSON.stringify([session.getHeader(), ...session.getEntries()]), conversationId]);
 }
@@ -1007,6 +1050,7 @@ integration("压缩与推理使用同一模型，轮次中断后续接已保存�
   assert.equal(state.models.at(-1).model, reasoningModel);
   const [saved] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
   assert(saved[0].entries.some(({ type }) => type === "compaction"));
+  assertConversationOnly(saved[0].entries);
   assert.doesNotMatch(JSON.stringify(saved[0].entries), /请说明后续步骤|已输出/);
 
   state.routerFailure = null;
@@ -1156,6 +1200,139 @@ integration("知识库已开启但模型未调用时，不检索、不受知识�
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
   assert.deepEqual(state.searches, []);
   assert.deepEqual(state.reads, []);
+});
+
+const wireQuestion = "电汇入金需要哪些步骤？";
+const wireAnswer = "1. 进入入金页面。\n2. 选择入金账号，指定目标钱包或交易账号。\n3. 核对收款账户。";
+const wireSearch = { name: "search_knowledge", parameters: { query: "电汇入金" } };
+
+integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解释第二步，检索材料仅当轮可见", async ({ chat, pool, state, restart }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "旧预览材料，含流程全文" }];
+  state.modelTools = [wireSearch];
+  state.answerText = wireAnswer;
+  const first = await chat(question(wireQuestion));
+  const { conversationId, requestId } = first.events.at(-1).data;
+  const [[saved]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+  assertConversationOnly(saved.entries);
+  assert.doesNotMatch(JSON.stringify(saved.entries), /旧预览材料|选择入金账号|电汇入金|knowledge:1/);
+
+  await restart();
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "新版指南，选择收款钱包或交易账号" }];
+  state.page = { ...helpPage, excerpt: "新正文只应当轮可见" };
+  state.modelTools = [wireSearch, { name: "read_knowledge", parameters: { ref: helpPage.ref } }];
+  state.answerText = "第二步是选择资金要存入的钱包或交易账号。";
+  const followup = "第二步能详细解释一下吗？";
+  const second = await chat(question(followup, conversationId));
+  assert.equal(second.events.at(-1).event, "done");
+  const [guard, initial, afterSearch, afterRead] = state.models.slice(-4);
+  assert.doesNotMatch(JSON.stringify(guard), /电汇入金|选择入金账号/);
+  assert.deepEqual(initial.messages.slice(1), [
+    { role: "user", content: wireQuestion }, { role: "assistant", content: wireAnswer },
+    { role: "user", content: [{ type: "text", text: followup }] },
+  ]);
+  for (const request of [initial, afterSearch, afterRead]) {
+    assert.equal(request.messages.filter(m => m.content === wireAnswer).length, 1);
+    assert.doesNotMatch(JSON.stringify(request), /受限查询|详细内容未保留|旧预览材料/);
+    assert(!JSON.stringify(request).includes(requestId));
+  }
+  assert.match(JSON.stringify(afterRead), /新正文只应当轮可见/);
+  assert.deepEqual(state.searches.map(s => s.query), ["电汇入金", "电汇入金"]);
+
+  state.modelTools = [];
+  const next = await chat(question("那第三步呢？", conversationId));
+  assert.equal(next.events.at(-1).event, "done");
+  assert.deepEqual(state.models.at(-1).messages.slice(1).map(m => m.content),
+    [wireQuestion, wireAnswer, followup, state.answerText, [{ type: "text", text: "那第三步呢？" }]]);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /旧预览材料|新版指南|新正文只应当轮可见|knowledge:1/);
+  state.answerText = "好的。";
+  for (const text of ["等我看一下", "看到了", "我还有个问题", "第一步怎么操作？"]) {
+    assert.equal((await chat(question(text, conversationId))).events.at(-1).event, "done");
+  }
+  assert.equal(state.models.at(-1).messages[2].content, wireAnswer);
+  await chat(question("第二步呢？"));
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /电汇入金|选择入金账号/);
+});
+
+integration("私有查询和知识检索混用时，追问不恢复私有问答和查询结果", async ({ chat, state, restart }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "电汇说明原文" }];
+  state.answerText = "我的余额为 1250.00 USD。";
+  state.modelTools = [wireSearch, listWallets];
+  const first = await chat(question("查余额并介绍电汇步骤"));
+  assert.equal(first.events.at(-1).event, "done");
+  await restart();
+  state.modelTools = [];
+  const next = await chat(question("然后呢？", first.events.at(-1).data.conversationId));
+  assert.equal(next.events.at(-1).event, "done");
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /查余额并介绍|我的余额|1250\.00|wallet-1|电汇说明原文|详细内容未保留/);
+});
+
+integration("知识问答指针按客户、会话和完成状态校验，超长回答仅限制追问上下文", async ({ chat, state, runtime, pool }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "电汇原始预览" }];
+  state.modelTools = [wireSearch];
+  state.answerText = wireAnswer + "更多说明".repeat(1200) + "末尾标记";
+  const first = await chat(question(wireQuestion));
+  assert.equal(deltaText(first), state.answerText);
+  const { conversationId, requestId } = first.events.at(-1).data;
+  const owner = { customerId: customer };
+  assert.deepEqual(await runtime.store.knowledgeTurns({ customerId: "other" }, conversationId, [requestId]), []);
+  assert.deepEqual(await runtime.store.knowledgeTurns(owner, randomUUID(), [requestId]), []);
+  assert.deepEqual(await runtime.store.knowledgeTurns(owner, conversationId, [requestId]),
+    [{ id: requestId, question: wireQuestion, answer: state.answerText }]);
+  state.modelTools = [];
+  state.answerText = "请选择目标钱包或交易账号。";
+  assert.equal((await chat(question("第二步呢？", conversationId))).events.at(-1).event, "done");
+  const [, ask, reply] = state.models.at(-1).messages;
+  assert.equal(ask.content, wireQuestion);
+  assert(reply.content.startsWith(wireAnswer));
+  assert(ask.content.length + reply.content.length <= 4096);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /末尾标记|电汇原始预览/);
+  await pool.execute("UPDATE xme_agent_turn SET response_payload = JSON_REMOVE(response_payload, '$.references') WHERE request_id = ?", [requestId]);
+  assert.deepEqual(await runtime.store.knowledgeTurns(owner, conversationId, [requestId]),
+    [{ id: requestId, question: null, answer: null }]);
+  await pool.execute("UPDATE xme_agent_turn SET status = 'interrupted' WHERE request_id = ?", [requestId]);
+  assert.deepEqual(await runtime.store.knowledgeTurns(owner, conversationId, [requestId]), []);
+});
+
+integration("旧占位按已完成的问答恢复，跳过被拦截的提问和私有轮，写回只留知识问答指针", async ({ chat, pool, state, restart }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "知识原文仅当轮可见" }];
+  state.modelTools = [listWallets];
+  state.answerText = "钱包余额为 1250.00 USD。";
+  const first = await chat(question("查询我的余额"));
+  const { conversationId } = first.events.at(-1).data;
+  state.modelTools = [wireSearch];
+  state.answerText = wireAnswer;
+  const second = await chat(question(wireQuestion, conversationId));
+  const { requestId } = second.events.at(-1).data;
+  state.guardReply = '{"verdict":"BLOCK"}';
+  await chat(question("这个问题被拦截", conversationId));
+  state.guardReply = '{"verdict":"ALLOW"}';
+
+  const legacy = SessionManager.inMemory("/legacy/app");
+  for (let i = 0; i < 2; i++) {
+    legacy.appendMessage({ role: "user", timestamp: 0, content: "上一轮是一次受限查询。" });
+    legacy.appendMessage({ role: "assistant", timestamp: 0,
+      content: [{ type: "text", text: "上一轮的详细内容未保留，需要时请重新查询。" }] });
+  }
+  legacy.appendCustomEntry("xme.private-query", { tool: "get_wallets" });
+  await pool.execute("UPDATE xme_agent_pi_session SET entries = ? WHERE conversation_id = ?",
+    [JSON.stringify([legacy.getHeader(), ...legacy.getEntries()]), conversationId]);
+  await restart();
+  state.modelTools = [];
+  state.answerText = "第二步是选择入金账号。";
+  assert.equal((await chat(question("第二步呢？", conversationId))).events.at(-1).event, "done");
+  const messages = state.models.at(-1).messages;
+  assert.equal(messages[1].content, wireQuestion);
+  assert.equal(messages[2].content, wireAnswer);
+  assert.doesNotMatch(JSON.stringify(messages), /旧占位|受限查询|详细内容未保留|查询我的余额|1250\.00|被拦截|知识原文/);
+  const [[{ entries }]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+  assertConversationOnly(entries);
+  assert.deepEqual(entries.filter(e => e.customType === "xme.knowledge-turn").map(e => e.details.requestId), [requestId]);
+  assert.equal(entries.at(-1).data.tool, "get_wallets");
+  assert.doesNotMatch(JSON.stringify(entries), /受限查询|详细内容未保留|查询我的余额|1250\.00|电汇入金/);
 });
 
 integration("预览足够就直接回答，下一轮不能复用上一次的文档引用", async ({ chat, state }) => {
@@ -1402,30 +1579,36 @@ integration("守卫拦截时跳过知识检索，检索失败时停止推理", a
   assert.deepEqual(modelNames(state), [guardModel, guardModel, reasoningModel]);
 });
 
-integration("知识轮保存安全压缩摘要，下一轮复用摘要", async ({ chat, pool, state }) => {
-  const first = await chat(question("如何进入帮助页？"));
-  assert.equal(first.events.at(-1).event, "done");
-  const { conversationId } = first.events.at(-1).data;
-  await seedLongSession(pool, conversationId);
+integration("知识轮保存安全压缩摘要，下一轮复用摘要", async ({ chat, pool, state, runtime }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.modelTools = [searchHelp];
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "首轮文档原文" }];
+  state.answerText = "上一轮给客户展示的青松入口";
+  const first = await chat(question("如何进入帮助页？"));
+  assert.equal(first.events.at(-1).event, "done");
+  const { conversationId, requestId } = first.events.at(-1).data;
+  await seedLongSession(pool, conversationId, (await runtime.store.piSession(conversationId)).at(-1));
   state.knowledge[tenant] = [{ ...helpPage, excerpt: "本轮引用：红松入口" }];
   state.answerText = "当轮答案引用红松入口";
   const followUp = await chat(question("接着解释入口", conversationId));
   assert.equal(followUp.events.at(-1).event, "done");
   const summaries = state.models.filter(isSummaryRequest);
   assert(summaries.length > 0);
-  assert(summaries.every(({ messages }) => !JSON.stringify(messages).includes("红松入口")));
+  assert.doesNotMatch(JSON.stringify(summaries), /红松入口|青松入口|首轮文档原文|如何进入帮助页|<cwd>/);
+  assert(!JSON.stringify(summaries).includes(requestId));
+  assert.match(JSON.stringify(state.models.at(-1).messages), /青松入口/);
   assert.match(JSON.stringify(state.models.at(-1).messages), /红松入口/);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /首轮文档原文/);
   const [saved] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
   assert(saved[0].entries.some(({ type }) => type === "compaction"));
-  assert.doesNotMatch(JSON.stringify(saved[0].entries), /红松入口|接着解释入口|第 0 轮页面导航问题/);
+  assertConversationOnly(saved[0].entries);
+  assert.doesNotMatch(JSON.stringify(saved[0].entries), /红松入口|青松入口|接着解释入口|第 0 轮页面导航问题/);
 
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: false };
   state.answerText = "请查看帮助页";
   assert.equal((await chat(question("继续上次的说明", conversationId))).events.at(-1).event, "done");
   assert.equal(state.models.filter(isSummaryRequest).length, summaries.length);
-  assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /红松入口|接着解释入口/);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /红松入口|青松入口|如何进入帮助页|接着解释入口/);
 });
 
 

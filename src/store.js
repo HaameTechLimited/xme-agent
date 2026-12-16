@@ -160,6 +160,20 @@ export class AgentStore {
     return session?.entries;
   }
 
+  async knowledgeTurns(subject, conversationId, requestIds) {
+    const ids = requestIds.slice(-historyPageSize);
+    // 旧版快照没有请求 ID，须保留私有轮的顺序，但不取回它的问答。
+    return rows(this.pool, `
+      SELECT request_id AS id,
+        IF(response_payload->'$.references' = JSON_ARRAY(), question, NULL) AS question,
+        IF(response_payload->'$.references' = JSON_ARRAY(), response_payload->>'$.text', NULL) AS answer
+      FROM xme_agent_turn
+      WHERE conversation_id = ? AND customer_id = ? AND status = 'completed'
+        ${ids.length ? `AND request_id IN (${ids.map(() => "?").join(",")})` : ""}
+      ORDER BY created_at DESC, id DESC LIMIT ${historyPageSize}
+    `, [conversationId, subject.customerId, ...ids]);
+  }
+
   async finish(turn, status, result, sessionEntries) {
     return this.transaction(async (db) => {
       const [conversation] = await rows(db, `

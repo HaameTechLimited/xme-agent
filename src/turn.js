@@ -5,7 +5,7 @@ import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log } from "./logging.js";
 
-async function generate({ question, entries, modelRun, router, config, signal, onDelta, onToolCall, tools, saveCheckpoint }) {
+async function generate({ turn, entries, loadKnowledgeTurns, modelRun, router, config, signal, onDelta, onToolCall, tools, saveCheckpoint }) {
   const pi = await openPiSession({
     modelRun,
     modelRuntime: await router.sessionRuntime(),
@@ -13,7 +13,7 @@ async function generate({ question, entries, modelRun, router, config, signal, o
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
     prepareReasoning: (context) => addPreviousQuery(tools.knowledge.prepare(context), tools.previousQuery),
-    restricted: () => tools.usesPrivateData || tools.knowledge.used,
+    loadKnowledgeTurns: config.tenant.knowledgeEnabled ? loadKnowledgeTurns : undefined,
   });
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
@@ -35,7 +35,7 @@ async function generate({ question, entries, modelRun, router, config, signal, o
   signal.addEventListener("abort", abortAgent, { once: true });
   try {
     signal.throwIfAborted();
-    await session.prompt(question, { expandPromptTemplates: false });
+    await session.prompt(turn.question, { expandPromptTemplates: false });
     signal.throwIfAborted();
     if (tools.failure) throw tools.failure;
     if (!message || message.stopReason === "error" || message.stopReason === "aborted") {
@@ -47,7 +47,8 @@ async function generate({ question, entries, modelRun, router, config, signal, o
       text,
       references: tools.references,
       knowledgeRefs: tools.knowledge.refs,
-      sessionEntries: pi.snapshot(tools.query),
+      sessionEntries: pi.snapshot({ query: tools.query, usesPrivateData: tools.usesPrivateData,
+        knowledgeRequestId: tools.knowledge.used ? turn.id : undefined }),
     };
   } finally {
     saveCheckpoint(pi.checkpoint);
@@ -120,7 +121,8 @@ export function createTurnService({ store, upstreams, router }) {
             readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
           });
           result = await generate({
-            question, modelRun, router, config, signal, entries, tools,
+            turn, modelRun, router, config, signal, entries, tools,
+            loadKnowledgeTurns: (ids) => store.knowledgeTurns(subject, turn.conversationId, ids),
             saveCheckpoint: (entries) => { checkpoint = entries; },
             onToolCall() { preambleLength = emitted.length; },
             onDelta(delta) {

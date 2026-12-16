@@ -151,6 +151,8 @@ test("only guard requests require a strict verdict schema and receive the curren
     assert.deepEqual(call.messages[1], { role: "user", content: question });
   }
   assert.equal(calls[1].response_format, undefined);
+  assert.doesNotMatch(calls[1].messages[0].content, /<cwd>/);
+  assert.match(calls[1].messages[0].content, /平台回答提示词[\s\S]*租户回答提示词/);
   assert.equal(calls[1].provider.require_parameters, undefined);
   assert.equal(calls[1].max_tokens, undefined);
   assert.equal(calls[1].max_completion_tokens, undefined);
