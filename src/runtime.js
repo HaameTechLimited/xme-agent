@@ -21,7 +21,7 @@ export function createAgentPool(uri) {
 export async function createRuntime(environment = process.env) {
   const config = {
     databaseUrl: required(environment, "DATABASE_URL"),
-    crmUrl: required(environment, "CRM_ADAPTER_URL"),
+    crmClientUrl: required(environment, "CRM_CLIENT_URL"),
     saasUrl: required(environment, "HCS_SAAS_URL"),
     saasToken: required(environment, "HCS_SAAS_XME_AGENT_SERVICE_TOKEN"),
     routerUrl: environment.OPENROUTER_BASE_URL ?? "https://openrouter.ai/api/v1",

@@ -241,7 +241,7 @@ async function fixture(t) {
   const newServer = async () => {
     const config = await store.internalConfig();
     runtime.upstreams = createUpstreams({
-      ...config, crmUrl: baseUrl, saasUrl: baseUrl, saasToken: "saas-token",
+      ...config, crmClientUrl: baseUrl, saasUrl: baseUrl, saasToken: "saas-token",
     });
     return createHttpServer({ store, gatewayToken: config.crmToken,
       turns: createTurnService({ ...runtime, router: createOpenRouter(baseUrl + "/api/v1", "test-key") }),
@@ -471,10 +471,11 @@ integration("两个调用方向共用租户库凭据，重启后同时使用轮�
 });
 
 integration("启动从租户库读取凭据和保留前导零的租户编码", async ({ pool, baseUrl }) => {
-  const environment = { DATABASE_URL: databaseUrl, CRM_ADAPTER_URL: baseUrl, HCS_SAAS_URL: baseUrl,
+  const environment = { DATABASE_URL: databaseUrl, CRM_CLIENT_URL: baseUrl, HCS_SAAS_URL: baseUrl,
     HCS_SAAS_XME_AGENT_SERVICE_TOKEN: "saas-token", OPENROUTER_API_KEY: "test-key", SAAS_TENANT_CODE: "unused-env-tenant" };
   const runtime = await createRuntime(environment);
   try {
+    assert.equal(runtime.config.crmClientUrl, baseUrl);
     assert.equal(runtime.config.saasTenantCode, tenant);
     assert.equal(runtime.config.crmToken, serviceSecret);
     assert.equal(runtime.config.saasToken, environment.HCS_SAAS_XME_AGENT_SERVICE_TOKEN);

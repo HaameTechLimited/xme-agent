@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadEnvironment } from "../src/environment.js";
+import { createRuntime } from "../src/runtime.js";
 
 test("local startup defaults to dev even on a deployment branch checkout", () => {
-  const env = loadEnvironment({ CRM_ADAPTER_URL: "http://localhost:8089" });
+  const env = loadEnvironment({ CRM_CLIENT_URL: "http://localhost:8089" });
   assert.equal(env.APP_ENV, "dev");
-  assert.equal(env.CRM_ADAPTER_URL, "http://localhost:8089");
+  assert.equal(env.CRM_CLIENT_URL, "http://localhost:8089");
   assert.equal(loadEnvironment({ APP_ENV: "dev", GIT_BRANCH: "master" }).APP_ENV, "dev");
+});
+
+test("缺少 CRM Client 地址时启动错误指出需要注入的变量", async () => {
+  await assert.rejects(createRuntime({ DATABASE_URL: "mysql://localhost/xme_agent_test" }), {
+    message: "Missing CRM_CLIENT_URL",
+  });
 });
 
 test("each deployment branch selects its own SaaS endpoint", () => {
@@ -18,6 +25,7 @@ test("each deployment branch selects its own SaaS endpoint", () => {
     const env = loadEnvironment({ GIT_BRANCH: branch, NODE_ENV: "production" });
     assert.equal(env.APP_ENV, profile);
     assert.equal(env.HCS_SAAS_URL, url);
+    assert.equal(env.CRM_CLIENT_URL, undefined);
     assert.equal(env.DATABASE_URL, undefined);
   }
 });

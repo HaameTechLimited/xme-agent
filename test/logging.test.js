@@ -143,7 +143,7 @@ test("internal requests propagate the trace and exclude tool query and knowledge
   const lines = [];
   const close = configureLogging({ LOG_LEVEL: "debug" }, { write: (line) => lines.push(line) });
   t.after(close);
-  const api = createUpstreams({ crmUrl: "http://crm", saasUrl: "http://saas", saasTenantCode: "0017",
+  const api = createUpstreams({ crmClientUrl: "http://crm", saasUrl: "http://saas", saasTenantCode: "0017",
     crmToken: "private-token", saasToken: "private-token" });
   t.mock.method(globalThis, "fetch", async (url, options) => {
     assert.equal(options.headers["X-Trace-Id"], trace);

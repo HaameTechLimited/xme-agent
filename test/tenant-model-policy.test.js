@@ -21,7 +21,7 @@ test("internal calls use the credentials and string tenant code loaded from sys_
     assert.equal(headers["X-XME-Tenant-Proof"], undefined);
     return Response.json([]);
   });
-  await createUpstreams({ ...config, crmUrl: "http://crm.test", saasUrl: "http://saas.test" })
+  await createUpstreams({ ...config, crmClientUrl: "http://crm.test", saasUrl: "http://saas.test" })
     .clientTool({ customerId: "customer" }, "get_wallets", {});
 });
 
@@ -37,7 +37,7 @@ test("runtime uses the SaaS tenant fallback prompt only when CRM has no tenant p
   t.mock.method(globalThis, "fetch", async (url) => Response.json(
     url.hostname === "crm.test" ? { enabled: true, version: "c1", systemPrompt: crmPrompt, tone: crmTone } : runtime
   ));
-  const adapters = createUpstreams({ crmUrl: "http://crm.test", saasUrl: "http://saas.test", saasTenantCode: "0001" });
+  const adapters = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test", saasTenantCode: "0001" });
   const first = await adapters.settings({ customerId: "customer" });
   assert.equal(first.periodId, "p");
   assert.equal(first.tenant.systemPrompt, "SaaS fallback");
@@ -175,7 +175,7 @@ test("守卫与推理共用安全边界及最近一轮问答，提示词和输�
 
 test("SaaS receives the same tenant proof as CRM and no CRM service secret", async (t) => {
   const crmToken = "x".repeat(32);
-  const api = createUpstreams({ crmUrl: "http://crm.test", saasUrl: "http://saas.test",
+  const api = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test",
     saasTenantCode: "0017", saasToken: "service", crmToken });
   const paths = [];
   let credit = { available: "0.000000000000000001", periodId: "p" };

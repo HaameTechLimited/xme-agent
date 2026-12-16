@@ -59,13 +59,13 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
 }
 
 export function createUpstreams(config) {
-  const crm = createApi(config.crmUrl, config.crmToken, "crm_unavailable", config.saasTenantCode);
+  const crmClient = createApi(config.crmClientUrl, config.crmToken, "crm_unavailable", config.saasTenantCode);
   const proof = createHash("sha256").update("xme-saas-v1:" + config.crmToken).digest("hex");
   const saas = createApi(config.saasUrl, config.saasToken, "saas_unavailable", undefined, proof);
   const tenantPath = `/internal/xme/tenants/${encodeURIComponent(config.saasTenantCode)}`;
 
   async function crmAccess(subject, signal) {
-    const value = await crm("/internal/xme/access", { subject, signal });
+    const value = await crmClient("/internal/xme/access", { subject, signal });
     if (typeof value?.enabled !== "boolean") {
       throw new RequestError(503, "crm_unavailable");
     }
@@ -86,7 +86,7 @@ export function createUpstreams(config) {
       }, "Tool filter summary");
     }
     try {
-      const data = await crm(`/internal/mcp/tools/${tool}?${new URLSearchParams(parameters)}`, { subject, signal });
+      const data = await crmClient(`/internal/mcp/tools/${tool}?${new URLSearchParams(parameters)}`, { subject, signal });
       const rows = Array.isArray(data) ? data : data?.rows;
       log.info({ ...fields, event: "tool.completed", result_count: Array.isArray(rows) ? rows.length : Number(data != null),
         duration_ms: Math.round(performance.now() - start) }, "CRM tool completed");
@@ -104,7 +104,7 @@ export function createUpstreams(config) {
     const recoverable = { 400: "invalid_request", 404: search ? undefined : "knowledge_not_found" };
     log.info({ event: "knowledge.started", operation }, "Knowledge request started");
     try {
-      const result = await crm("/internal/xme/knowledge/" + operation, {
+      const result = await crmClient("/internal/xme/knowledge/" + operation, {
         method: "POST", subject, body, signal, recoverable,
       });
       const rows = search ? result : [result];

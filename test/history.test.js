@@ -19,7 +19,7 @@ test("历史按本次请求合并相同查询，逐条检查可见范围，下�
     if (url.searchParams.get("pageNum") === "2") return new Response(null, { status: 403 });
     return Response.json({ rows: [{ id: visible }] });
   });
-  const upstreams = createUpstreams({ crmUrl: "http://crm.test", saasUrl: "http://saas.test", saasTenantCode: "0017", crmToken: "test" });
+  const upstreams = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test", saasTenantCode: "0017", crmToken: "test" });
   const store = { history: async () => ({ items: Array.from({ length: 10 }, (_, i) => {
     const parameters = i % 2 ? { pageNum: 1, type: "wallet" } : { type: "wallet", pageNum: 1 };
     if (i >= 8) parameters.pageNum = 2;

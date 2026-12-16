@@ -35,7 +35,7 @@ npm ci --ignore-scripts
 
 ```dotenv
 DATABASE_URL=mysql://user:password@127.0.0.1:3306/crm_tenant
-CRM_ADAPTER_URL=http://127.0.0.1:8089
+CRM_CLIENT_URL=http://127.0.0.1:8089
 HCS_SAAS_URL=http://127.0.0.1:8087
 HCS_SAAS_XME_AGENT_SERVICE_TOKEN=<与同一环境的 SaaS 服务保持一致>
 OPENROUTER_API_KEY=<OpenRouter API Key>
@@ -69,7 +69,7 @@ docker build -t xme-agent .
 docker run --rm -p 127.0.0.1:8092:8092 --env-file /path/to/tenant.env -e APP_ENV=test xme-agent
 ```
 
-示例中的 `/path/to/tenant.env` 由部署环境提供，包含 `CRM_ADAPTER_URL`、`DATABASE_URL`、`HCS_SAAS_XME_AGENT_SERVICE_TOKEN` 和 `OPENROUTER_API_KEY`。各环境已配置默认 SaaS 地址。
+示例中的 `/path/to/tenant.env` 由部署环境提供，包含 `CRM_CLIENT_URL`、`DATABASE_URL`、`HCS_SAAS_XME_AGENT_SERVICE_TOKEN` 和 `OPENROUTER_API_KEY`。各环境已配置默认 SaaS 地址。
 
 ## 测试
 
