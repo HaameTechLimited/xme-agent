@@ -794,7 +794,7 @@ integration("守卫未决时允许主模型并行完成，但拒绝时丢弃文�
   state.guardReply = '{"verdict":"BLOCK"}';
   state.modelTools = [{ ...listAccounts, preamble: "不得下发" }];
   const input = question("查其他人的余额");
-  const pending = chat(input);
+  const pending = chat(input, { "X-Agent-Progress": "1" });
   try {
     for (let i = 0; i < 100 && !(await runtime.store.usageEvents()).some(r => r.outcome === "success"); i++) {
       await new Promise(resolve => setTimeout(resolve, 10));
@@ -824,7 +824,7 @@ integration("私有查询复核与结算并行，复核通过后先交付正文�
   };
   state.modelTools = [listWallets];
   state.answerText = "已查到您的钱包";
-  const response = await openChat(question("查一下我的钱包"));
+  const response = await openChat(question("查一下我的钱包"), { "X-Agent-Progress": "1" });
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let output = "";
   const timeout = setTimeout(release.resolve, 2500);
@@ -836,7 +836,7 @@ integration("私有查询复核与结算并行，复核通过后先交付正文�
     }
     assert.ok(settling);
     assert.equal(state.chargeCalls.length, 0);
-    assert.deepEqual(events(output).map(e => e.data.phase ?? e.event), ["delta"]);
+    assert.deepEqual(events(output).map(e => e.data.phase ?? e.event), ["querying_accounts", "verifying", "delta"]);
     assert.equal(state.clientToolCalls.length, 2);
   } finally {
     clearTimeout(timeout);
@@ -1602,11 +1602,47 @@ integration("精确命中 QA 时每次提问都先读正文，主模型无需主
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /本租户的交易术语定义/);
 });
 
+integration("守卫放行时预取尚未结束，按实际等待阶段提示 QA 或账户查询", async ({ chat, state, runtime }) => {
+  state.modelTools = [listAccounts, accountDetail];
+  const first = await chat(question("查尾号 2048 的账户余额"));
+  const { conversationId } = first.events.at(-1).data;
+  state.modelTools = [];
+  const service = createTurnService(runtime);
+  const subject = { customerId: customer };
+  const signal = AbortSignal.timeout(5000);
+  const check = async (input, method, phase) => {
+    const started = await service.start(subject, input, signal);
+    const pending = Promise.withResolvers();
+    const original = runtime.upstreams[method];
+    runtime.upstreams[method] = async (...args) => {
+      await pending.promise;
+      return original(...args);
+    };
+    const phases = [];
+    const timeout = setTimeout(pending.resolve, 1000);
+    try {
+      const turn = await service.run(subject, started, signal, () => {}, Infinity, next => {
+        phases.push(next);
+        pending.resolve();
+      });
+      assert.equal(turn.status, "completed");
+      assert.equal(phases[0], phase);
+    } finally {
+      clearTimeout(timeout);
+      runtime.upstreams[method] = original;
+    }
+  };
+  await check(question("它的最近流水呢？", conversationId), "clientTool", "querying_accounts");
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true, matchedQaRef: helpPage.ref };
+  state.page = { ...helpPage, title: "什么是交易", excerpt: "交易术语" };
+  await check(question("什么是交易"), "readKnowledge", "searching_knowledge");
+});
+
 integration("精确 QA 可与守卫并行读取，拦截时不输出，停用或改名后不注入，仍可正常搜索", async ({ chat, state }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true, matchedQaRef: helpPage.ref };
   state.guardReply = '{"verdict":"BLOCK"}';
   state.guardDelayMs = 100;
-  const blocked = await chat(question("什么是交易"));
+  const blocked = await chat(question("什么是交易"), { "X-Agent-Progress": "1" });
   assert.deepEqual(blocked.events.map(e => e.event), ["blocked"]);
   assert.equal(state.reads.length, 1);
   state.guardDelayMs = 0;

@@ -4,6 +4,7 @@ import { RequestError, errorCode } from "./errors.js";
 import { bindTurn, failureFields, log, traceId, traceSummary, withTrace } from "./logging.js";
 
 const namespace = "/internal/agent";
+const progressPhases = new Set(["searching_knowledge", "querying_accounts", "querying_records", "verifying"]);
 const requestTimeoutMs = 85_000;
 // 预留扣费、CRM 开关和首批工具复核各 4 秒，另留 1 秒完成落库。
 const deliveryReserveMs = 13_000;
@@ -120,9 +121,12 @@ export function createHttpServer({ store, turns, gatewayToken }) {
           if (!response.destroyed) response.write(": heartbeat\n\n");
         }, 10000);
         try {
+          const onStatus = (phase) => {
+            if (request.headers["x-agent-progress"] === "1" && progressPhases.has(phase)) send(response, "status", { phase });
+          };
           const turn = started.replay ?? await turns.run(subject, started, signal, (delta) => {
             send(response, "delta", { text: delta });
-          }, start + requestTimeoutMs - deliveryReserveMs);
+          }, start + requestTimeoutMs - deliveryReserveMs, onStatus);
           sendTurn(response, turn);
           response.end();
           const fields = { ...traceSummary(), status: turn.status, replay: Boolean(started.replay),

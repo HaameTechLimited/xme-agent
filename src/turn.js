@@ -5,7 +5,7 @@ import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log } from "./logging.js";
 
-async function generate({ turn, history, modelRun, router, config, signal, onDelta, onToolCall, tools, saveCheckpoint }) {
+async function generate({ turn, history, modelRun, router, config, signal, onDelta, onToolCall, onStatus, tools, saveCheckpoint }) {
   const pi = await openPiSession({
     modelRun,
     modelRuntime: await router.sessionRuntime(),
@@ -22,6 +22,11 @@ async function generate({ turn, history, modelRun, router, config, signal, onDel
   };
   let message;
   const unsubscribe = session.subscribe((event) => {
+    if (event.type === "tool_execution_start") {
+      if (event.toolName.endsWith("_knowledge")) onStatus("searching_knowledge");
+      else if (["get_wallets", "get_trading_accounts"].includes(event.toolName)) onStatus("querying_accounts");
+      else onStatus("querying_records");
+    }
     if (event.type === "message_end" && event.message.role === "assistant") {
       message = event.message;
       const calls = message.content.filter(({ type }) => type === "toolCall");
@@ -101,7 +106,7 @@ export function createTurnService({ store, upstreams, router }) {
       return { turn, config, isNew: !input.conversationId };
     },
 
-    async run(subject, { turn, config, isNew }, signal, onDelta, modelDeadline) {
+    async run(subject, { turn, config, isNew }, signal, onDelta, modelDeadline, onStatus = () => {}) {
       let emitted = "";
       let preambleLength = 0;
       let status = "completed";
@@ -113,6 +118,11 @@ export function createTurnService({ store, upstreams, router }) {
       const modelRun = createModelRun({
         turn, subject, periodId: config.periodId, settings: config, signal: workSignal, modelDeadline, store, upstreams, router,
       });
+      let phase;
+      const progress = next => {
+        if (phase !== next && !workSignal.aborted) onStatus(next);
+        phase = next;
+      };
       try {
         const question = turn.question;
         const entries = isNew ? [] : await store.piSession(turn.conversationId);
@@ -125,21 +135,31 @@ export function createTurnService({ store, upstreams, router }) {
           readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
         });
         const { decision } = await modelRun.startGuard(question, guardPrevious(history, tools.previousQuery));
+        // 只报告守卫放行时仍在等待的预取，避免补发已结束的阶段。
+        let preparing;
+        const prefetch = async (phase, request) => {
+          preparing = phase;
+          try {
+            await request;
+          } finally {
+            preparing = undefined;
+          }
+        };
         const produce = async () => {
           if (config.tenant.knowledgeEnabled) {
             const ref = config.tenant.matchedQaRef;
-            if (ref) await tools.knowledge.loadQa(ref, question, workSignal);
+            if (ref) await prefetch("searching_knowledge", tools.knowledge.loadQa(ref, question, workSignal));
             log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!tools.knowledge.matchedQa },
               "Exact QA lookup completed");
           }
           if (tools.shouldPrefetch) {
-            await tools.prefetchSelection();
+            await prefetch("querying_accounts", tools.prefetchSelection());
             // 预取只在服务内进行，私有引用须等放行后才能发给模型。
             if (!await decision) return;
           }
           workSignal.throwIfAborted();
           return generate({
-            turn, modelRun, router, config, signal: workSignal, history, tools,
+            turn, modelRun, router, config, signal: workSignal, history, tools, onStatus: progress,
             saveCheckpoint: entries => { checkpoint = entries; },
             onToolCall() { preambleLength = emitted.length; },
             onDelta(delta) {
@@ -153,6 +173,7 @@ export function createTurnService({ store, upstreams, router }) {
         const [guard, answer] = await Promise.allSettled([
           decision.then(allowed => {
             if (!allowed) stop.abort();
+            else if (preparing) progress(preparing);
             return allowed;
           }, error => { stop.abort(); throw error; }),
           produce(),
@@ -174,6 +195,7 @@ export function createTurnService({ store, upstreams, router }) {
       // 复核与结算相互独立。私有答复通过复核即可交付，终态仍等待结算及持久化。
       const deliver = async () => {
         if (failure || status !== "completed") return;
+        if (result.references.length) progress("verifying");
         await verifyStored(subject, result, signal);
         signal.throwIfAborted();
         if (emitted.length === preambleLength) {
