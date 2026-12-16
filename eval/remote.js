@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventSourceParserStream } from "eventsource-parser/stream";
 import { cases } from "./cases.js";
-import { remoteConfig } from "./modes.js";
 
 async function chat({ url, token, customerId }, message, conversationId) {
   const started = performance.now();
@@ -35,23 +34,21 @@ async function chat({ url, token, customerId }, message, conversationId) {
 }
 
 export default class RemoteProvider {
-  constructor({ config: { mode } }) {
-    this.mode = mode;
-    const { url, token, customerId } = remoteConfig(mode);
-    if (!url || !token || !customerId) throw new Error("Missing remote URL, token or test customer for " + mode);
-  }
-
-  id() { return "xme:remote:" + this.mode; }
+  id() { return "xme:remote:dev"; }
 
   async callApi(scenario) {
-    const [, steps] = cases.find(([name]) => name === scenario);
+    const { XME_EVAL_DEV_URL: url, XME_EVAL_DEV_TOKEN: token, XME_EVAL_DEV_CUSTOMER_ID: customerId } = process.env;
+    if (!url || !token || !customerId) throw new Error("Missing Dev URL, token or test customer");
+    const match = cases.find(([name]) => name === scenario);
+    if (!match) throw new Error("Unknown Dev scenario: " + scenario);
+    const [, steps] = match;
     const turns = [];
     for (const { question } of steps) {
-      const turn = await chat(remoteConfig(this.mode), question, turns.at(-1)?.conversationId);
+      const turn = await chat({ url, token, customerId }, question, turns.at(-1)?.conversationId);
       turns.push(turn);
       if (["failed", "interrupted"].includes(turn.status)) break;
     }
     return { output: turns.map(t => t.question + "\n[" + t.status + "] " + t.text + "\nrequestId " + (t.requestId ?? "—")).join("\n\n"),
-      metadata: { mode: "remote", environment: this.mode, turns } };
+      metadata: { mode: "remote", environment: "dev", turns } };
   }
 }

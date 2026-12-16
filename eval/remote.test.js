@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import grade, { cases } from "./cases.js";
-import { modes, remoteConfig } from "./modes.js";
+import config from "./promptfooconfig.js";
 import RemoteProvider from "./remote.js";
 
 function remote(t) {
-  const config = { XME_EVAL_TEST_URL: "http://agent.invalid:8092", XME_EVAL_TEST_TOKEN: "fixture-token",
-    XME_EVAL_TEST_CUSTOMER_ID: "fixture-id" };
+  const config = { XME_EVAL_DEV_URL: "http://agent.invalid:8092", XME_EVAL_DEV_TOKEN: "fixture-token",
+    XME_EVAL_DEV_CUSTOMER_ID: "fixture-id" };
   for (const [key, value] of Object.entries(config)) {
     const previous = process.env[key];
     t.after(() => {
@@ -15,13 +15,14 @@ function remote(t) {
     });
     process.env[key] = value;
   }
-  return new RemoteProvider({ config: { mode: "test" } });
+  return new RemoteProvider();
 }
 
-test("只接受已定义的远端环境", () => {
-  assert.deepEqual(Object.keys(modes), ["dev", "test", "staging"]);
-  assert.equal(cases.length, 5);
-  assert.throws(() => remoteConfig("prod"));
+test("原生评测配置仅使用 Dev，所有用例带评分规则", () => {
+  assert.deepEqual(config.providers, ["file://./remote.js"]);
+  assert.equal(new RemoteProvider().id(), "xme:remote:dev");
+  assert.equal(config.tests.length, cases.length);
+  assert.ok(config.tests.every(t => t.assert[0].value === "file://./cases.js"));
 });
 
 function sse(data) {

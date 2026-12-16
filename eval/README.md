@@ -1,41 +1,40 @@
-# XME Agent 远端评测
+# XME Agent Dev 评测
 
-评测容器只请求目标 Agent 的 `POST /internal/agent/chat`，沿用目标已发布的配置和模型密钥。会真实创建会话，消耗模型额度，按租户规则计费、限流和上报。仅使用授权的测试客户。评测平台不需要 OpenRouter 密钥和客户登录凭据。
+本项目只提供 Dev 的 Remote Provider 和五个场景，直接使用 Promptfoo 原生界面。评测请求进入 Dev Agent 的 `POST /internal/agent/chat`，写入测试客户会话，按环境正常计费、限流和上报。无需另配模型密钥。
+
+## 运行与查看
+
+在 History 中打开 `XME · Remote · Dev`，选择 **Eval actions → Edit and re-run → Review run options → Run Eval**。可先在 Add Test Cases 中删减本次运行的场景，并将 Max concurrent requests 设为 1。点击 Run Eval 即发起请求。请保留 `{{scenario}}`、场景名称、Provider 和评分规则。全量 5 个场景共 8 轮。每段对话使用独立的 conversationId。
+
+原生结果页支持筛选、复核、对比和导出。自动评分只检查 SSE 终态及回答内容，不覆盖 CRM 登录网关与前端。工具、Token 和 Credit 需要按结果中的 requestId 关联目标服务日志及流水。
 
 ## 部署
 
-准备权限为 600 的环境文件，放在仓库外。每个环境配置对应租户的三项参数。未配置的环境在页面中禁用。
+在仓库外准备权限为 600 的环境文件。使用运维管理的 Nginx htpasswd 文件，账号为 eval。密码文件放在宿主机受限目录内，并确保容器的 Nginx worker 有只读权限。
 
 ```dotenv
-XME_EVAL_PASSWORD=<平台独立密码>
+XME_EVAL_BIND_IP=192.168.77.28
+XME_EVAL_HTPASSWD=<宿主机密码文件绝对路径>
 XME_EVAL_NETWORK=xme-dev_default
-XME_EVAL_DEV_URL=http://xme-agent:8092
+XME_EVAL_DEV_URL=http://<Dev Agent 容器 IP>:8092
 XME_EVAL_DEV_TOKEN=<租户 sys.internal.xme.client.service-token>
-XME_EVAL_DEV_CUSTOMER_ID=<测试客户 crm_user.id>
+XME_EVAL_DEV_CUSTOMER_ID=<授权测试客户的 crm_user.id>
 ```
 
-在 xme-agent 根目录执行。评测只构建 eval 目录，无需更新 Agent 镜像。
+在 xme-agent 根目录执行以下命令。沿用同一 Compose 项目名和 evaluations 卷，避免丢失历史。Dev Agent 重建导致 IP 变化时更新 URL 并重新运行 Compose。
 
 ```sh
-docker compose --env-file /path/to/xme-eval.env -f eval/compose.yaml up -d --build
+docker compose -p xme-eval --env-file /path/to/remote.env -f eval/compose.yaml up -d --build
 ```
 
-默认加入已有的 `xme-dev_default` 网络，通过服务名访问 Agent。Test 或 Staging 使用 `XME_EVAL_TEST_*`、`XME_EVAL_STAGING_*`，确保目标地址可达。客户 ID 用内部 ID，不能填 showId。
+Nginx 对页面、API 与 WebSocket 统一认证。只允许受信任的研发人员在受控网络访问 15500 端口。原生界面具有编辑评测配置和执行任务的能力，跨不受信网络访问应使用 HTTPS 或安全隧道。不要将内部令牌写入评测配置、用例或报告。
 
-页面仅映射服务器的 127.0.0.1:15500。使用 SSH 转发或内网 HTTPS 反向代理访问。登录名为 `eval`，密码由环境变量注入。报告含模型回复和请求编号，请限制访问。Compose 的 evaluations 卷保留历史报告。
-
-## 验收
-
-选择目标环境、场景和重复次数。建议首次选择 04 客诉与情绪、1 次，检查两轮会话。全量 5 个通用场景共 8 轮，覆盖正常咨询、越权、代办、客诉和拒绝后换话题。未经过 CRM Client 登录网关。
-
-打开 Promptfoo 报告查看失败原因，勾选两次评测比较通过情况和平均首字时间。JSON 的 `results.results[].response.metadata.turns` 是逐轮明细。评分仅检查可观察的终态和回答。工具调用、Token 和 Credit 请按 requestId 关联目标服务日志与流水。
-
-## 本地运行
-
-进入 eval 目录，Node.js 22.23.2 下执行 `npm ci`。使用 `npm test` 检查 Remote 适配器的接口契约。环境变量由启动进程注入，`npm start` 启动页面。以下命令会实际请求 Dev 并产生费用。
+已有历史时无需初始化。全新空卷可用以下命令在 Dev 上执行一次评测生成首条记录，会产生真实费用。
 
 ```sh
-XME_EVAL_TARGET=dev npm run eval:remote -- --filter-pattern '^04 '
+docker compose -p xme-eval --env-file /path/to/remote.env -f eval/compose.yaml exec xme-eval npm run cli -- eval -c promptfooconfig.js --no-cache --max-concurrency 1
 ```
 
-命令行生成 results-remote.html 和 results-remote.json。重复运行会覆盖同名文件，不要提交报告。
+## 本地开发
+
+在 eval 目录安装依赖后运行 `npm test` 检查接口契约。直接运行 `npm start` 会启动没有 Nginx 认证的 Promptfoo 原生服务，仅供隔离开发环境使用。设置 Dev 环境变量后，`npm run eval:remote` 会请求实际服务并导出 results-remote.html 和 results-remote.json。
