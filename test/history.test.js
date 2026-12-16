@@ -8,6 +8,52 @@ import { createUpstreams } from "../src/upstreams.js";
 
 const subject = { customerId: "history-owner" };
 
+test("交付先检查开关，再并发复核最多四项，复用查询仍逐条核对 ID", async (t) => {
+  const upstreams = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test", crmToken: "test" });
+  let enabled = false;
+  let active = 0;
+  let peak = 0;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname === "/internal/xme/access") return Response.json({ enabled });
+    const page = url.searchParams.get("pageNum");
+    calls.push(page);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    return Response.json({ rows: [{ id: page }] });
+  });
+  const refs = [1, 2, 3, 4, 5].map(pageNum => ({
+    tool: "get_fund_flows", parameters: { type: "wallet", pageNum }, ids: [String(pageNum)],
+  }));
+  await assert.rejects(upstreams.authorizeDelivery(subject, refs), { code: "agent_disabled" });
+  assert.deepEqual(calls, []);
+  enabled = true;
+  const duplicate = { ...refs[0], parameters: { pageNum: 1, type: "wallet" }, ids: ["hidden"] };
+  await assert.rejects(upstreams.authorizeDelivery(subject, [...refs, duplicate]), { code: "account_access_denied" });
+  assert.deepEqual(calls, ["1", "2", "3", "4", "5"]);
+  assert.equal(peak, 4);
+  assert.equal(active, 0);
+});
+
+test("同批复核失败按引用顺序返回，未通过时不再发起下一批", async t => {
+  const upstreams = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test", crmToken: "test" });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname === "/internal/xme/access") return Response.json({ enabled: true });
+    const page = url.searchParams.get("pageNum");
+    calls.push(page);
+    if (page === "1") await new Promise(resolve => setImmediate(resolve));
+    if (page === "2") return new Response(null, { status: 503 });
+    return Response.json({ rows: [] });
+  });
+  const refs = [1, 2, 3, 4, 5].map(pageNum => ({
+    tool: "get_payment_orders", parameters: { pageNum }, ids: ["revoked"],
+  }));
+  await assert.rejects(upstreams.authorizeDelivery(subject, refs), { code: "account_access_denied" });
+  assert.deepEqual(calls, ["1", "2", "3", "4"]);
+});
+
 test("历史按本次请求合并相同查询，逐条检查可见范围，下一次读取重新授权", async (t) => {
   const calls = [];
   let visible = "visible";

@@ -9,6 +9,7 @@ const modelId = (value) => text(value) && value.length <= 160 && /^[\w.-]+\/[\w.
 const toolNames = (value) => value === undefined || (Array.isArray(value) && value.every(text));
 const policyText = (value) => text(value) && value.length <= 16000;
 const limit = (value) => Number.isSafeInteger(value) && value > 0 && value <= 1000000;
+const verificationConcurrency = 4;
 
 function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
   const base = new URL(baseUrl);
@@ -214,7 +215,7 @@ export function createUpstreams(config) {
       if (!checks.has("access")) checks.set("access", crmAccess(subject, signal));
       const access = await checks.get("access");
       if (!access.enabled) throw new RequestError(403, "agent_disabled");
-      for (const { tool, parameters, ids } of references) {
+      const verify = async ({ tool, parameters, ids }) => {
         const query = new URLSearchParams(parameters);
         query.sort();
         const key = `${tool}?${query}`;
@@ -225,6 +226,13 @@ export function createUpstreams(config) {
         if (ids.some((id) => !visible.has(id))) {
           throw new RequestError(403, "account_access_denied");
         }
+      };
+      // 同批请求全部结束后按原顺序处理失败，避免历史翻页时前一批仍在占用连接。
+      for (let i = 0; i < references.length; i += verificationConcurrency) {
+        const batch = references.slice(i, i + verificationConcurrency);
+        const results = await Promise.allSettled(batch.map(verify));
+        const failure = results.find(result => result.status === "rejected");
+        if (failure) throw failure.reason;
       }
     },
   };
