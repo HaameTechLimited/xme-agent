@@ -124,7 +124,7 @@ test("不能在跨账户类型查询、列表权限关闭或已撤权时静默�
   assert.equal(again.query.selection, undefined);
 });
 
-test("对旧快照同样校验目录中的工具名、参数、合法日期和已读状态", async () => {
+test("追问线索按工具目录校验参数、日期和已读状态", async () => {
   const startTime = "2026-01-01 00:00:00";
   const endTime = "2026-12-31 23:59:59";
   const query = { tool: "get_payment_orders", type: "deposit", isRead: 1, startTime, endTime };

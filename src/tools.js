@@ -61,7 +61,7 @@ function isDateFilter(value) {
   return Number.isFinite(Date.parse(iso)) && new Date(iso).toISOString() === iso;
 }
 
-// 查询意图既要重新校验旧快照，也要限制新快照的内容。禁止收集问题、回答和任意工具参数。
+// 查询线索只保留工具允许的筛选条件。
 function queryIntent(tool, parameters) {
   const intent = { tool };
   const fields = filters.get(tool);
@@ -100,7 +100,7 @@ function explicitRow(name, question, rows) {
 }
 
 function createQueryContext({ previous, conversationId, question, enabled }) {
-  // 指纹只在当前会话内比较。有效对象必须来自本轮授权的 CRM 列表，不能回放旧账号或拿尾号替代 ID。
+  // 只在当前会话内用指纹匹配本轮授权列表。
   const key = (name, id) => id ? createHash("sha256").update(JSON.stringify([conversationId, name, id])).digest("base64url") : undefined;
   let prior = isClientTool(previous?.tool) && enabled(previous.tool) ? queryIntent(previous.tool, previous) : undefined;
   const lookup = prior && listTool(prior);
@@ -130,7 +130,7 @@ function createQueryContext({ previous, conversationId, question, enabled }) {
         candidate = row ? rowKey(row) : undefined;
       } else {
         const id = name === TRADING ? parameters.accountRef ?? parameters.accountId : parameters.walletId;
-        // 不指定 walletId 表示全部钱包，不能退回列表中的旧选择。
+        // 省略 walletId 表示全部钱包。
         selected.add(key(name, id));
       }
     },
@@ -179,7 +179,7 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
       if (result.error === "knowledge_not_found") {
         candidates.delete(ref);
         reads.delete(ref);
-        // 失效和起点越界共用 404。撤回该条目的所有旧片段，重新搜索才能读取。
+        // 条目失效或读取越界时撤回已取片段，要求重新搜索。
         for (const [i, prior] of results.entries()) {
           if (Array.isArray(prior)) results[i] = prior.filter((hit) => hit.ref !== ref);
           else if (prior.ref === ref) results[i] = result;

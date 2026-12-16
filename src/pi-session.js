@@ -17,7 +17,7 @@ function conversationPair({ question, answer }, model) {
 }
 
 function linkBranch(header, entries) {
-  // 快照仅含仍生效的分支。旧的首条消息可能已被移除，压缩检查点也不保留系统提示副本。
+  // 过滤消息后，重连父节点和压缩起点。
   return [header, ...entries.map(({ systemMessage, ...entry }, i) => {
     if (entry.type === "compaction") entry.firstKeptEntryId = entries[0].id;
     entry.parentId = entries[i - 1]?.id ?? null;
@@ -25,70 +25,45 @@ function linkBranch(header, entries) {
   })];
 }
 
-function legacyQuestion({ message }) {
-  return message?.role === "user" && message.timestamp === 0 && message.content === "上一轮是一次受限查询。";
-}
-
-// 旧版没有请求 ID，按同会话已完成的提问倒序对齐。首次写回后只按 ID 读取。
-function upgradePlaceholders(history, recent) {
-  const questions = history.filter(e => e.message?.role === "user" || e.customType === knowledgeEntry)
-    .reverse().slice(0, recent.length);
-  return history.flatMap((entry, i) => {
-    if (i && legacyQuestion(history[i - 1]) && entry.message?.role === "assistant" && entry.message.timestamp === 0) return [];
-    if (!legacyQuestion(entry)) return [entry];
-    const requestId = recent[questions.indexOf(entry)]?.id;
-    if (!requestId) return [];
-    return [{ type: "custom_message", id: entry.id, timestamp: entry.timestamp,
-      customType: knowledgeEntry, details: { requestId }, content: "", display: false }];
-  });
-}
-
-async function knowledgeHistory(entries, loadKnowledgeTurns) {
+function knowledgeContext(recent) {
   const turns = new Map();
-  const legacy = entries?.some(legacyQuestion);
-  const ids = new Set(entries?.filter(e => e.customType === knowledgeEntry).map(e => e.details.requestId));
-  if (!legacy && !ids.size) return { entries, turns };
-  const recent = loadKnowledgeTurns ? await loadKnowledgeTurns(legacy ? [] : [...ids]) : [];
-  const [header, ...branch] = entries;
-  const history = legacy ? upgradePlaceholders(branch, recent) : branch;
-  if (legacy) {
-    for (const e of history) if (e.customType === knowledgeEntry) ids.add(e.details.requestId);
-  }
-  // Pi 估算上下文时看不到临时展开的正文。优先保留近期完整问答，仅当最新一条超长时截取开头。
+  // 优先保留最近的完整问答，仅允许截取最新一条回答。
   let remaining = knowledgeHistoryChars;
   for (const { id, question, answer } of recent) {
-    if (!ids.has(id) || !answer) continue;
     remaining -= question.length;
     if (remaining <= 0 || (turns.size && answer.length > remaining)) break;
-    turns.set(id, { question, answer: answer.slice(0, remaining).toWellFormed() });
-    remaining -= answer.length;
+    const reply = answer.slice(0, remaining).toWellFormed();
+    turns.set(id, { question, answer: reply });
+    remaining -= reply.length;
   }
-  const restored = history.filter(e => e.customType !== knowledgeEntry || turns.has(e.details.requestId));
-  return { entries: linkBranch(header, restored), turns };
+  return turns;
 }
 
 function snapshot(manager) {
-  // Pi 会将摘要排到有效上下文的开头。持久化时保留原分支顺序，重连被压缩的父节点。
+  // Pi 将摘要排在上下文开头，落库时按分支顺序保存有效消息。
   const active = new Set(manager.buildContextEntries());
-  // 系统提示和工具声明每轮按当前权限重建，旧的系统消息及其补丁不参与续聊。
   const { cwd, ...header } = manager.getHeader();
   const entries = manager.getBranch().filter((entry) => active.has(entry) && entry.message?.role !== "system");
   return linkBranch(header, entries);
 }
 
-function restoreSession(cwd, entries) {
-  if (!entries?.length) return SessionManager.inMemory(cwd);
-  const [header, ...history] = entries;
+function restoreSession(cwd, [header, ...history]) {
+  if (!header) return SessionManager.inMemory(cwd);
   return SessionManager.inMemory(cwd, undefined, [{ ...header, cwd }, ...history]);
 }
 
-export async function prepareHistory(entries, loadKnowledgeTurns) {
-  // 元数据只留最新一份，进入 Pi 前取下，防止对象指纹进入模型消息和压缩摘要。
-  const last = entries?.at(-1);
-  const prior = last?.type === "custom" && last.customType === queryEntry ? last : undefined;
-  const { entries: branch, turns } = await knowledgeHistory(prior ? entries.slice(0, -1) : entries, loadKnowledgeTurns);
-  const sessionManager = restoreSession(process.cwd(), branch);
-  return { sessionManager, safeBase: snapshot(sessionManager), turns, prior };
+export async function prepareHistory(entries = [], loadKnowledgeTurns) {
+  // 对象指纹不进入模型消息和压缩摘要。
+  const last = entries.at(-1);
+  const prior = last?.customType === queryEntry ? last : undefined;
+  let safeBase = prior ? entries.slice(0, -1) : entries;
+  const ids = safeBase.filter(e => e.customType === knowledgeEntry).map(e => e.details.requestId);
+  const turns = knowledgeContext(ids.length && loadKnowledgeTurns ? await loadKnowledgeTurns(ids) : []);
+  if (turns.size < ids.length) {
+    const [header, ...history] = safeBase;
+    safeBase = linkBranch(header, history.filter(e => e.customType !== knowledgeEntry || turns.has(e.details.requestId)));
+  }
+  return { safeBase, turns, prior };
 }
 
 function guardDialogue(question, reply) {
@@ -103,7 +78,7 @@ export function guardPrevious({ safeBase, turns, prior }, authorizedQuery) {
     return topic && { topic, type: authorizedQuery.type };
   }
   const last = safeBase.at(-1);
-  if (last.customType === knowledgeEntry) {
+  if (last?.customType === knowledgeEntry) {
     const { question, answer } = turns.get(last.details.requestId);
     return guardDialogue(question, answer);
   }
@@ -115,7 +90,8 @@ export function guardPrevious({ safeBase, turns, prior }, authorizedQuery) {
 
 export async function openPiSession({ modelRun, modelRuntime, history, systemPrompt, tools, prepareReasoning }) {
   const cwd = process.cwd();
-  const { sessionManager, safeBase, prior } = history;
+  const { safeBase, prior } = history;
+  const sessionManager = restoreSession(cwd, safeBase);
 
   const settingsManager = SettingsManager.inMemory({
     // 32K 窗口需给 Pi 默认保留的 20K 近期上下文留足空间。
@@ -152,7 +128,7 @@ export async function openPiSession({ modelRun, modelRuntime, history, systemPro
     if (event.type === "compaction_start") compacting = true;
     if (event.type === "compaction_end") {
       compacting = false;
-      // A summary created after the new question starts may repeat restricted content.
+      // 新提问开始后的摘要可能包含本轮私有数据。
       if (!promptStarted && !event.aborted && event.result) checkpoint = snapshot(sessionManager);
     }
   });

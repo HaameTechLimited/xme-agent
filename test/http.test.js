@@ -487,11 +487,8 @@ integration("启动从租户库读取凭据和保留前导零的租户编码", a
   await assert.rejects(createRuntime(environment), { code: "crm_tenant_code_unconfigured" });
 });
 
-integration("共用凭据缺失时旧配置键不能作为缺省值", async ({ pool, runtime }) => {
+integration("CRM Client 服务凭据为空时拒绝启动", async ({ pool, runtime }) => {
   await pool.execute("UPDATE sys_config SET config_value = '' WHERE config_key = ?", [serviceKey]);
-  await pool.execute(`
-    INSERT IGNORE INTO sys_config (config_key, config_value) VALUES ('sys.internal.agent.service-token', ?)
-  `, [serviceSecret]);
   await assert.rejects(runtime.store.internalConfig(), { code: "crm_adapter_token_unconfigured" });
 });
 
@@ -1050,35 +1047,25 @@ integration("重启后恢复当前会话的 Pi 快照，新会话从当前问题
   assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /页面入口在哪里/);
 });
 
-integration("旧快照续聊只使用当前提示词与授权工具，受限轮次写回时去掉工作目录和旧工具声明", async ({ chat, pool, state }) => {
+integration("租户调整配置后，续聊只使用本轮的提示词与授权工具", async ({ chat, pool, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, systemPrompt: "首次提问的租户指令" };
   const initial = await chat(question("如何查看钱包？"));
   const { conversationId } = initial.events.at(-1).data;
-  const read = async () => {
-    const [[row]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
-    return row.entries;
-  };
-  const entries = await read();
-  entries[0].cwd = "/legacy/app";
-  const old = SessionManager.inMemory("/legacy/app", undefined, entries);
-  old.appendMessage({ role: "system", content: "", timestamp: 0,
-    sections: { cwd: "<cwd>\n/legacy/app\n</cwd>", preamble: "旧版平台指令" },
-    toolsAdded: state.models.at(-1).tools.map(tool => tool.function) });
-  await pool.execute("UPDATE xme_agent_pi_session SET entries = ? WHERE conversation_id = ?",
-    [JSON.stringify([old.getHeader(), ...old.getEntries()]), conversationId]);
+  assert.match(state.models.at(-1).messages[0].content, /首次提问的租户指令/);
 
   state.tenantSettings[tenant] = { ...crmSettings, systemPrompt: "当前租户指令", toolNames: ["get_wallets"] };
   state.modelTools = [listWallets];
   const next = await chat(question("现在余额呢？", conversationId));
   assert.equal(next.events.at(-1).event, "done");
   for (const request of state.models.slice(-2)) {
-    assert.doesNotMatch(JSON.stringify(request), /<cwd>|\/legacy\/app|旧版平台指令/);
+    assert.doesNotMatch(JSON.stringify(request), /<cwd>|首次提问的租户指令/);
     assert.match(request.messages[0].content, /当前租户指令/);
     assert.match(JSON.stringify(request.messages), /如何查看钱包/);
     assert.deepEqual(request.tools.map(tool => tool.function.name), ["get_wallets"]);
   }
-  const saved = await read();
-  assertConversationOnly(saved);
-  assert.equal(saved.at(-1).data.tool, "get_wallets");
+  const [[{ entries }]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
+  assertConversationOnly(entries);
+  assert.equal(entries.at(-1).data.tool, "get_wallets");
 });
 
 async function seedLongSession(pool, conversationId, tail) {
@@ -1360,7 +1347,7 @@ integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解�
   ]);
   for (const request of [initial, afterSearch, afterRead]) {
     assert.equal(request.messages.filter(m => m.content === wireAnswer).length, 1);
-    assert.doesNotMatch(JSON.stringify(request), /受限查询|详细内容未保留|旧预览材料/);
+    assert.doesNotMatch(JSON.stringify(request), /旧预览材料/);
     assert(!JSON.stringify(request).includes(requestId));
   }
   assert.match(JSON.stringify(afterRead), /新正文只应当轮可见/);
@@ -1397,7 +1384,7 @@ integration("私有查询和知识检索混用时，追问不恢复私有问答�
   const next = await chat(question("然后呢？", first.events.at(-1).data.conversationId));
   assert.equal(next.events.at(-1).event, "done");
   assert.deepEqual(guardInput(state.models.at(-2)), { previous: { topic: "钱包" }, current: "然后呢？" });
-  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /查余额并介绍|我的余额|1250\.00|wallet-1|电汇说明原文|详细内容未保留/);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /查余额并介绍|我的余额|1250\.00|wallet-1|电汇说明原文/);
 });
 
 integration("知识问答指针按客户、会话和完成状态校验，超长回答仅限制追问上下文", async ({ chat, state, runtime, pool }) => {
@@ -1409,6 +1396,7 @@ integration("知识问答指针按客户、会话和完成状态校验，超长�
   assert.equal(deltaText(first), state.answerText);
   const { conversationId, requestId } = first.events.at(-1).data;
   const owner = { customerId: customer };
+  assert.deepEqual(await runtime.store.knowledgeTurns(owner, conversationId, []), []);
   assert.deepEqual(await runtime.store.knowledgeTurns({ customerId: "other" }, conversationId, [requestId]), []);
   assert.deepEqual(await runtime.store.knowledgeTurns(owner, randomUUID(), [requestId]), []);
   assert.deepEqual(await runtime.store.knowledgeTurns(owner, conversationId, [requestId]),
@@ -1425,13 +1413,12 @@ integration("知识问答指针按客户、会话和完成状态校验，超长�
   assert(ask.content.length + reply.content.length <= 4096);
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /末尾标记|电汇原始预览/);
   await pool.execute("UPDATE xme_agent_turn SET response_payload = JSON_REMOVE(response_payload, '$.references') WHERE request_id = ?", [requestId]);
-  assert.deepEqual(await runtime.store.knowledgeTurns(owner, conversationId, [requestId]),
-    [{ id: requestId, question: null, answer: null }]);
-  await pool.execute("UPDATE xme_agent_turn SET status = 'interrupted' WHERE request_id = ?", [requestId]);
+  assert.deepEqual(await runtime.store.knowledgeTurns(owner, conversationId, [requestId]), []);
+  await pool.execute("UPDATE xme_agent_turn SET status = 'interrupted', response_payload = JSON_SET(response_payload, '$.references', JSON_ARRAY()) WHERE request_id = ?", [requestId]);
   assert.deepEqual(await runtime.store.knowledgeTurns(owner, conversationId, [requestId]), []);
 });
 
-integration("旧占位按已完成的问答恢复，跳过被拦截的提问和私有轮，写回只留知识问答指针", async ({ chat, pool, state, restart }) => {
+integration("重启后按请求 ID 恢复知识追问，排除私有查询和被拦截的消息", async ({ chat, pool, state, restart, runtime }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.knowledge[tenant] = [{ ...helpPage, excerpt: "知识原文仅当轮可见" }];
   state.modelTools = [listWallets];
@@ -1443,18 +1430,13 @@ integration("旧占位按已完成的问答恢复，跳过被拦截的提问和�
   const second = await chat(question(wireQuestion, conversationId));
   const { requestId } = second.events.at(-1).data;
   state.guardReply = '{"verdict":"BLOCK"}';
-  await chat(question("这个问题被拦截", conversationId));
+  const blocked = await chat(question("这个问题被拦截", conversationId));
+  assert.equal(blocked.events.at(-1).event, "blocked");
   state.guardReply = '{"verdict":"ALLOW"}';
 
-  const legacy = SessionManager.inMemory("/legacy/app");
-  for (let i = 0; i < 2; i++) {
-    legacy.appendMessage({ role: "user", timestamp: 0, content: "上一轮是一次受限查询。" });
-    legacy.appendMessage({ role: "assistant", timestamp: 0,
-      content: [{ type: "text", text: "上一轮的详细内容未保留，需要时请重新查询。" }] });
-  }
-  legacy.appendCustomEntry("xme.private-query", { tool: "get_wallets" });
-  await pool.execute("UPDATE xme_agent_pi_session SET entries = ? WHERE conversation_id = ?",
-    [JSON.stringify([legacy.getHeader(), ...legacy.getEntries()]), conversationId]);
+  const ids = [first, second, blocked].map(reply => reply.events.at(-1).data.requestId);
+  assert.deepEqual(await runtime.store.knowledgeTurns({ customerId: customer }, conversationId, ids),
+    [{ id: requestId, question: wireQuestion, answer: wireAnswer }]);
   await restart();
   state.modelTools = [];
   state.answerText = "第二步是选择入金账号。";
@@ -1462,12 +1444,12 @@ integration("旧占位按已完成的问答恢复，跳过被拦截的提问和�
   const messages = state.models.at(-1).messages;
   assert.equal(messages[1].content, wireQuestion);
   assert.equal(messages[2].content, wireAnswer);
-  assert.doesNotMatch(JSON.stringify(messages), /旧占位|受限查询|详细内容未保留|查询我的余额|1250\.00|被拦截|知识原文/);
+  assert.doesNotMatch(JSON.stringify(messages), /查询我的余额|1250\.00|被拦截|知识原文/);
   const [[{ entries }]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
   assertConversationOnly(entries);
   assert.deepEqual(entries.filter(e => e.customType === "xme.knowledge-turn").map(e => e.details.requestId), [requestId]);
   assert.equal(entries.at(-1).data.tool, "get_wallets");
-  assert.doesNotMatch(JSON.stringify(entries), /受限查询|详细内容未保留|查询我的余额|1250\.00|电汇入金/);
+  assert.doesNotMatch(JSON.stringify(entries), /查询我的余额|1250\.00|电汇入金/);
 });
 
 integration("预览足够就直接回答，下一轮不能复用上一次的文档引用", async ({ chat, state }) => {

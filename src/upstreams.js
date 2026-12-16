@@ -40,7 +40,7 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
       });
       status = response.status;
       if (response.status === 403 && subject) throw new RequestError(403, "crm_access_denied");
-      // 只允许调用方明确声明的业务错误，网关或旧路由的 404 仍按上游故障处理。
+      // 只有约定的业务错误码允许模型重试。
       const code = recoverable?.[status];
       if (code && (await response.json()).error === code) throw new RequestError(status, code);
       if (!response.ok || (expectedStatus && response.status !== expectedStatus)) throw new RequestError(503, errorCode);
