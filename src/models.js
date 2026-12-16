@@ -58,7 +58,7 @@ export function createOpenRouter(baseUrl, apiKey) {
       };
     },
 
-    send(model, context, { stage, conversationId, signal, maxTokens, captureGeneration, captureUsage, captureResponse }) {
+    send(model, context, { stage, conversationId, signal, maxTokens, captureGeneration, captureUsage, captureResponse, onChunk }) {
       const guard = stage === "guard";
       // streamSimple 会自动补上 model.maxTokens，主模型的输出上限交给上游。
       const sendStream = stage === "reasoning" ? stream : streamSimple;
@@ -74,6 +74,7 @@ export function createOpenRouter(baseUrl, apiKey) {
         }),
         onResponse: ({ status }) => captureResponse?.(status),
         onProviderStreamEvent: (chunk) => {
+          if (chunk?.choices?.length || chunk?.usage) onChunk();
           if (chunk?.usage) captureUsage(chunk.usage);
           captureGeneration(chunk?.id);
         },
@@ -114,8 +115,9 @@ function failedMessage(model, code, signal) {
 const finishReasons = new Set(["stop", "length", "tool_calls", "function_call", "toolUse", "content_filter",
   "network_error", "aborted", "error"]);
 
-function failureReason(message, timedOut, httpStatus, guard) {
-  if (timedOut || httpStatus === 408 || httpStatus === 504) return "provider_timeout";
+function failureReason(message, timeoutReason, httpStatus, guard) {
+  if (timeoutReason) return timeoutReason;
+  if (httpStatus === 408 || httpStatus === 504) return "provider_timeout";
   if (message.stopReason === "aborted") return "request_aborted";
   if (httpStatus === 429) return "provider_rate_limited";
   if (httpStatus === 401 || httpStatus === 403) return "provider_auth_failed";
@@ -136,7 +138,31 @@ async function settle(store, upstreams, charge) {
     stage: charge.stage, amount_usd: charge.amountUsd }, "Credit charge confirmed");
 }
 
-export function createModelRun({ turn, subject, periodId, settings, signal, store, upstreams, router }) {
+const modelTimeoutMs = { guard: 12_000, reasoning: 60_000, compaction: 20_000 };
+
+function modelTimeout(stage, deadline) {
+  const controller = new AbortController();
+  const expire = reason => controller.abort(reason);
+  const remaining = Math.min(modelTimeoutMs[stage], deadline - performance.now());
+  const total = setTimeout(expire, remaining, "total_timeout");
+  if (remaining <= 0) expire("total_timeout");
+  let activity;
+  if (stage === "reasoning") activity = setTimeout(expire, 25_000, "first_chunk_timeout");
+  return {
+    signal: controller.signal,
+    onChunk() {
+      if (stage !== "reasoning") return;
+      clearTimeout(activity);
+      activity = setTimeout(expire, 15_000, "idle_timeout");
+    },
+    clear() {
+      clearTimeout(total);
+      clearTimeout(activity);
+    },
+  };
+}
+
+export function createModelRun({ turn, subject, periodId, settings, signal, modelDeadline = Infinity, store, upstreams, router }) {
   let accountingFailure;
   let requestFailure;
   const guardModel = router.model(settings.guardModel);
@@ -145,6 +171,13 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
   async function attempt(model, context, stage, onEvent, callSignal, { maxTokens, historyMessages }) {
     callSignal.throwIfAborted();
     if (accountingFailure) throw accountingFailure;
+    const guard = stage === "guard";
+    const failureCode = guard ? "guard_unavailable" : "model_unavailable";
+    if (performance.now() >= modelDeadline) {
+      log.warn({ event: "model.rejected", stage, model: model.id, timeout: true,
+        failure_reason: "total_timeout", error_code: failureCode }, "Model time budget exhausted");
+      throw new RequestError(503, failureCode);
+    }
     const info = { id: randomUUID(), requestId: turn.id, periodId, stage, modelId: model.id };
     try {
       await store.newAttempt(info, subject, settings.limits);
@@ -153,7 +186,6 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
       log[level]({ event: "model.rejected", stage, model: model.id, ...failureFields(error) }, "Model call not started");
       throw error;
     }
-    const guard = stage === "guard";
     // 守卫将历史与本轮合并为一个 JSON，日志按实际问答或查询线索计数，不记录正文。
     const contextMessages = context.messages.filter(({ role }) => role !== "system").length;
     const attemptFields = { stage, attempt_id: info.id, model: model.id, round: beginModel(stage),
@@ -172,16 +204,18 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
         log.warn({ event: "generation.delayed", attempt_id: info.id, ...failureFields(error) }, "Generation write delayed");
       });
     }
-    const timeout = AbortSignal.timeout(stage === "guard" ? 12_000 : 20_000);
-    const providerSignal = AbortSignal.any([callSignal, timeout]);
+    const timeout = modelTimeout(stage, modelDeadline);
+    const providerSignal = AbortSignal.any([callSignal, timeout.signal]);
     let message;
     let requestError;
     const startedAt = performance.now();
     try {
+      providerSignal.throwIfAborted();
       const upstream = router.send(model, context, {
         stage,
         conversationId: turn.conversationId,
         signal: providerSignal,
+        onChunk: timeout.onChunk,
         maxTokens,
         captureGeneration,
         captureResponse(status) { httpStatus = status; },
@@ -203,6 +237,8 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     } catch (error) {
       if (error instanceof RequestError) requestError = error;
       message = failedMessage(model, error?.code, providerSignal);
+    } finally {
+      timeout.clear();
     }
     const latencyMs = Math.round(performance.now() - startedAt);
     captureGeneration(message.responseId);
@@ -213,7 +249,6 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     const usable = guard ? Boolean(verdict)
       : Boolean(text || message.content.some(({ type }) => type === "toolCall"));
     const failed = message.stopReason === "error" || truncated || !usable;
-    const failureCode = guard ? "guard_unavailable" : "model_unavailable";
     const receipt = {
       latencyMs,
       outcome: message.stopReason === "aborted" ? "aborted" : failed ? "failed" : "completed",
@@ -227,9 +262,10 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
       input_tokens: counts.inputTokens, output_tokens: counts.outputTokens, reasoning_tokens: counts.reasoningTokens,
       cache_read_tokens: counts.cacheReadTokens, cache_write_tokens: counts.cacheWriteTokens, amount_usd: receipt.amountUsd };
     if (receipt.outcome !== "completed") {
-      const reason = truncated ? "output_truncated" : failureReason(message, timeout.aborted, httpStatus, guard);
+      const timeoutReason = timeout.signal.reason === providerSignal.reason ? timeout.signal.reason : undefined;
+      const reason = truncated ? "output_truncated" : failureReason(message, timeoutReason, httpStatus, guard);
       const level = reason === "request_aborted" ? "warn" : "error";
-      log[level]({ ...fields, event: guard ? "guard.failed" : "model.failed", timeout: timeout.aborted,
+      log[level]({ ...fields, event: guard ? "guard.failed" : "model.failed", timeout: Boolean(timeoutReason),
         failure_reason: reason,
         error_code: requestError?.code ?? failureCode }, "Model call failed");
     } else if (guard) {

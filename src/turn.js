@@ -97,7 +97,7 @@ export function createTurnService({ store, upstreams, router }) {
       return { turn, config };
     },
 
-    async run(subject, { turn, config }, signal, onDelta) {
+    async run(subject, { turn, config }, signal, onDelta, modelDeadline) {
       let emitted = "";
       let preambleLength = 0;
       let status = "completed";
@@ -105,7 +105,9 @@ export function createTurnService({ store, upstreams, router }) {
       let checkpoint;
       try {
         const question = turn.question;
-        const modelRun = createModelRun({ turn, subject, periodId: config.periodId, settings: config, signal, store, upstreams, router });
+        const modelRun = createModelRun({
+          turn, subject, periodId: config.periodId, settings: config, signal, modelDeadline, store, upstreams, router,
+        });
         const entries = await store.piSession(turn.conversationId);
         const history = await prepareHistory(entries, config.tenant.knowledgeEnabled
           ? (ids) => store.knowledgeTurns(subject, turn.conversationId, ids) : undefined);

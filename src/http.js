@@ -4,6 +4,9 @@ import { RequestError, errorCode } from "./errors.js";
 import { bindTurn, failureFields, log, traceId, traceSummary, withTrace } from "./logging.js";
 
 const namespace = "/internal/agent";
+const requestTimeoutMs = 85_000;
+// 预留扣费、CRM 开关和首批工具复核各 4 秒，另留 1 秒完成落库。
+const deliveryReserveMs = 13_000;
 const idPattern = /^[A-Za-z0-9._:-]{1,64}$/;
 const uuidPattern = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 
@@ -92,7 +95,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
     response.setHeader("X-Trace-Id", traceId());
     const disconnect = new AbortController();
     response.on("close", () => disconnect.abort());
-    const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(85000)]);
+    const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(requestTimeoutMs)]);
     try {
       if (request.method === "GET" && path === "/healthz") {
         json(response, 200, { status: "ok" });
@@ -119,7 +122,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
         try {
           const turn = started.replay ?? await turns.run(subject, started, signal, (delta) => {
             send(response, "delta", { text: delta });
-          });
+          }, start + requestTimeoutMs - deliveryReserveMs);
           sendTurn(response, turn);
           response.end();
           const fields = { ...traceSummary(), status: turn.status, replay: Boolean(started.replay),
