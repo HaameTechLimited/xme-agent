@@ -103,11 +103,12 @@ export function createTurnService({ store, upstreams, router }) {
       let status = "completed";
       let result;
       let checkpoint;
+      let failure;
+      const modelRun = createModelRun({
+        turn, subject, periodId: config.periodId, settings: config, signal, modelDeadline, store, upstreams, router,
+      });
       try {
         const question = turn.question;
-        const modelRun = createModelRun({
-          turn, subject, periodId: config.periodId, settings: config, signal, modelDeadline, store, upstreams, router,
-        });
         const entries = await store.piSession(turn.conversationId);
         const history = await prepareHistory(entries, config.tenant.knowledgeEnabled
           ? (ids) => store.knowledgeTurns(subject, turn.conversationId, ids) : undefined);
@@ -139,11 +140,21 @@ export function createTurnService({ store, upstreams, router }) {
           result.text = emitted.length > preambleLength ? emitted : emitted + result.text;
         }
       } catch (error) {
-        if (!(error instanceof RequestError) && !signal.aborted) {
-          log.error({ event: "turn.failed", ...failureFields(error) }, "Unexpected turn failure");
+        failure = error;
+      }
+      // 守卫拦截、工具失败和用户断开时，已经产生的费用仍需结算。
+      try {
+        await modelRun.settle();
+      } catch (error) {
+        log.error({ event: "accounting.failed", ...failureFields(error) }, "Turn settlement failed");
+        failure ??= error;
+      }
+      if (failure) {
+        if (!(failure instanceof RequestError) && !signal.aborted) {
+          log.error({ event: "turn.failed", ...failureFields(failure) }, "Unexpected turn failure");
         }
         status = emitted.length > preambleLength || signal.aborted ? "interrupted" : "failed";
-        result = { text: emitted, code: signal.aborted ? "request_interrupted" : errorCode(error) };
+        result = { text: emitted, code: signal.aborted ? "request_interrupted" : errorCode(failure) };
       }
       const { sessionEntries = checkpoint, ...reply } = result;
       const configVersions = { platform: config.platform.version, tenant: config.tenant.version };

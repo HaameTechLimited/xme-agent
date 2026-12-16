@@ -295,16 +295,20 @@ export class AgentStore {
       SELECT attempt_id AS id, request_id AS requestId, period_id AS periodId, stage,
              model_id AS modelId, generation_id AS generationId, input_tokens AS inputTokens,
              output_tokens AS outputTokens, CAST(amount_usd AS CHAR) AS amountUsd
-      FROM xme_agent_model_attempt
-      WHERE charged_at IS NULL AND (amount_usd IS NOT NULL OR
+      FROM xme_agent_model_attempt a
+      WHERE charged_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM xme_agent_turn t WHERE t.request_id = a.request_id
+            AND t.status = 'running' AND t.created_at > TIMESTAMPADD(SECOND, -120, UTC_TIMESTAMP()))
+        AND (amount_usd IS NOT NULL OR
           (generation_id IS NOT NULL AND created_at < TIMESTAMPADD(SECOND, -120, UTC_TIMESTAMP())))
       ORDER BY created_at, id
     `);
   }
 
-  charged(id) {
+  charged(ids) {
     return rows(this.pool, `
-      UPDATE xme_agent_model_attempt SET charged_at = COALESCE(charged_at, UTC_TIMESTAMP(6)) WHERE attempt_id = ?
-    `, [id]);
+      UPDATE xme_agent_model_attempt SET charged_at = UTC_TIMESTAMP(6)
+      WHERE charged_at IS NULL AND attempt_id IN (${ids.map(() => "?").join(",")})
+    `, ids);
   }
 }

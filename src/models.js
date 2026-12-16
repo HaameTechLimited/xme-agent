@@ -68,7 +68,7 @@ export function createOpenRouter(baseUrl, apiKey) {
         headers: stage === "reasoning" ? { "x-session-id": conversationId } : undefined,
         onPayload: (payload) => ({
           ...payload,
-          reasoning: guard ? { enabled: false } : { effort: "low" },
+          reasoning: guard ? { enabled: false } : { effort: "none" },
           ...(guard && { response_format: guardFormat }),
           provider: { ...payload.provider, allow_fallbacks: false, ...(guard && { require_parameters: true }) },
         }),
@@ -130,12 +130,15 @@ function failureReason(message, timeoutReason, httpStatus, guard) {
   return guard && textOf(message).trim() ? "invalid_verdict" : "empty_response";
 }
 
-async function settle(store, upstreams, charge) {
-  await upstreams.charge(charge);
-  await store.charged(charge.id);
-  recordCharge(charge.amountUsd);
-  log.info({ event: "credit.charged", request_id: charge.requestId, attempt_id: charge.id,
-    stage: charge.stage, amount_usd: charge.amountUsd }, "Credit charge confirmed");
+async function settle(store, upstreams, charges) {
+  if (!charges.length) return;
+  await upstreams.chargeBatch(charges);
+  await store.charged(charges.map(charge => charge.id));
+  for (const charge of charges) {
+    recordCharge(charge.amountUsd);
+    log.info({ event: "credit.charged", request_id: charge.requestId, attempt_id: charge.id,
+      stage: charge.stage, amount_usd: charge.amountUsd }, "Credit charge confirmed");
+  }
 }
 
 const modelTimeoutMs = { guard: 12_000, reasoning: 60_000, compaction: 20_000 };
@@ -163,6 +166,7 @@ function modelTimeout(stage, deadline) {
 }
 
 export function createModelRun({ turn, subject, periodId, settings, signal, modelDeadline = Infinity, store, upstreams, router }) {
+  const charges = [];
   let accountingFailure;
   let requestFailure;
   const guardModel = router.model(settings.guardModel);
@@ -278,20 +282,21 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
     }
     try {
       await store.recordReceipt(info.id, receipt);
-      if (receipt.amountUsd !== null) await settle(store, upstreams, { ...info, ...receipt, generationId });
+      if (receipt.amountUsd !== null) charges.push({ ...info, ...receipt });
     } catch (error) {
       accountingFailure = error;
-      log.error({ event: "accounting.failed", stage, attempt_id: info.id, ...failureFields(error) }, "Model settlement failed");
+      log.error({ event: "accounting.failed", stage, attempt_id: info.id, ...failureFields(error) }, "Model receipt write failed");
       throw error;
     }
     if (requestError) throw requestError;
-    // 截断也会产生费用。结算后中止，避免 Pi 继续执行不完整的工具调用或保存半截回答。
+    // 截断也会产生费用。记录回执后中止，避免 Pi 继续执行不完整的工具调用或保存半截回答。
     if (truncated || (guard && !usable)) throw new RequestError(503, failureCode);
     return guard ? verdict : message;
   }
 
   return {
     reasoningModel,
+    settle: () => settle(store, upstreams, charges),
     get requestFailure() { return requestFailure; },
 
     async guard(question, previous) {
@@ -342,7 +347,7 @@ export async function reconcileAttempts({ store, upstreams, router, reportError 
           await store.recordReceipt(attempt.id, receipt);
           Object.assign(attempt, receipt);
         }
-        await settle(store, upstreams, attempt);
+        await settle(store, upstreams, [attempt]);
       } catch (error) {
         reportError(attempt.id, error);
       }

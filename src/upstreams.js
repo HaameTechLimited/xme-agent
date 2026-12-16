@@ -16,7 +16,7 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error("Invalid adapter URL");
   }
-  return async (path, { method = "GET", subject, body, signal, idempotencyKey, expectedStatus, recoverable } = {}) => {
+  return async (path, { method = "GET", subject, body, signal, expectedStatus, recoverable } = {}) => {
     const headers = { Accept: "application/json", Authorization: `Bearer ${token}` };
     if (tenantProof) headers["X-XME-Tenant-Proof"] = tenantProof;
     const trace = traceId();
@@ -25,7 +25,6 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
       headers["X-Tenant-Code"] = saasTenantCode;
       headers["X-Customer-Id"] = subject.customerId;
     }
-    if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const deadline = AbortSignal.timeout(4000);
     const start = performance.now();
@@ -192,11 +191,11 @@ export function createUpstreams(config) {
       return saas(tenantPath + "/usage/agent", { method: "POST", body: event, expectedStatus: 204 });
     },
 
-    async charge(attempt) {
-      await saas(tenantPath + "/credit/charges", {
+    async chargeBatch(attempts) {
+      await saas(tenantPath + "/credit/charges/batch", {
         method: "POST",
-        idempotencyKey: attempt.id,
-        body: {
+        expectedStatus: 204,
+        body: attempts.map(attempt => ({
           attemptId: attempt.id,
           requestId: attempt.requestId,
           periodId: attempt.periodId,
@@ -206,7 +205,7 @@ export function createUpstreams(config) {
           inputTokens: attempt.inputTokens,
           outputTokens: attempt.outputTokens,
           amountUsd: attempt.amountUsd,
-        },
+        })),
       });
     },
 
