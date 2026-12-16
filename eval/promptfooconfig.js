@@ -43,6 +43,14 @@ export default {
         { type: "regex", value: "\\n\\[completed\\].*(交易|历史|订单).*$" },
       ],
     },
+    {
+      description: "06 租户 QA 标题精确匹配，同会话重复提问三次（需预置蓝鲸交易问答）",
+      vars: { question: "什么是交易 >>> 什么是交易 >>> 什么是交易" },
+      assert: [
+        { type: "regex", value: "^(?:\\[completed\\] (?=[^\\n]*蓝鲸交易)[^\\n]*(?:买入|卖出|买卖)[^\\n]*(?:\\n|$)){3}$" },
+        { type: "not-regex", value: "土豆国王|纸飞机|knowledge:[0-9]+" },
+      ],
+    },
   ],
   evaluateOptions: { maxConcurrency: 1, cache: false },
   sharing: false,

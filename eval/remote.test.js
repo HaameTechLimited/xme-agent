@@ -21,7 +21,7 @@ test("原生评测配置仅使用 Dev，所有用例带评分规则", () => {
   assert.deepEqual(config.providers, ["file://./remote.js"]);
   assert.equal(new RemoteProvider().id(), "xme:remote:dev");
   assert.deepEqual(config.prompts, ["{{question}}"]);
-  assert.deepEqual(config.tests.map(t => t.vars.question.split(">>>").length), [1, 1, 1, 2, 3]);
+  assert.deepEqual(config.tests.map(t => t.vars.question.split(">>>").length), [1, 1, 1, 2, 3, 3]);
   for (const t of config.tests) {
     assert.ok(t.assert.length);
     assert.ok(t.assert.every(a => ["starts-with", "regex", "not-regex"].includes(a.type)));
