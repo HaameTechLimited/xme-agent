@@ -11,7 +11,7 @@ const filters = new Map(clientTools.map(({ name, parameters }) => [name, paramet
 const keyword = { type: "string", minLength: 1, maxLength: 120, pattern: "\\S" };
 const maxSearchTerms = 5;
 const searchTool = {
-  name: "search_knowledge", label: "搜索知识库",
+  name: "search_knowledge", label: "搜索知识库", executionMode: "sequential",
   description: "一次搜索一个核心业务词 query 和最多 4 个相关词 keywords，例如出金、审核记录、资金流水、未到账。返回按相关度排序的最多 5 个段落，同一文档可有多段。内容足够就直接回答。",
   parameters: {
     type: "object", properties: { query: keyword, keywords: { type: "array", items: keyword, maxItems: maxSearchTerms - 1 } },
@@ -21,7 +21,7 @@ const searchTool = {
 const knowledgeTools = [
   searchTool,
   {
-    name: "read_knowledge", label: "读取知识库",
+    name: "read_knowledge", label: "读取知识库", executionMode: "sequential",
     description: "用本轮搜索命中的 ref 读取正文。字符偏移 offset 从 0 开始，可减小 offset 回读前文，向后续读用 nextOffset，null 表示已到末尾。每次最多 1200 字符。",
     parameters: {
       type: "object", properties: {
@@ -269,6 +269,29 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
   };
 }
 
+// HTTP 请求并发执行，按模型调用顺序交给引用与追问逻辑，避免网络时序改变上次选中的对象。
+function orderedReads(fetch) {
+  const waiting = [];
+  let active = 0;
+  let previous = Promise.resolve();
+  return async (name, args, signal) => {
+    const before = previous;
+    const done = Promise.withResolvers();
+    previous = done.promise;
+    if (active === 4) await new Promise(resolve => waiting.push(resolve));
+    else active++;
+    try {
+      signal.throwIfAborted();
+      return await fetch(name, args, signal);
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else active--;
+      await before;
+      done.resolve();
+    }
+  };
+}
+
 export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowledge, signal, previous, conversationId, question = "" }) {
   const enabled = (name) => [config.platform, config.tenant].every(({ toolNames }) => toolNames?.includes(name) ?? true);
   const context = createQueryContext({ previous, conversationId, question, enabled });
@@ -276,6 +299,7 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
   const knowledge = createKnowledgeContext(searchKnowledge, readKnowledge);
   let failure;
   let usedPrivateData = false;
+  const read = orderedReads(fetchTool);
   const available = clientTools.filter(({ name }) => enabled(name));
   if (config.tenant.knowledgeEnabled) available.push(...knowledgeTools);
   const definitions = available.map((tool) => ({
@@ -286,7 +310,7 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
         const scopedSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
         if (!isClientTool(tool.name)) return await knowledge.execute(tool.name, parameters, scopedSignal, callId);
         usedPrivateData = true;
-        const data = await fetchTool(tool.name, parameters, scopedSignal);
+        const data = await read(tool.name, parameters, scopedSignal);
         if (tool.name === TRADING && parameters.accountRef && data?.accountRef !== parameters.accountRef) {
           throw new RequestError(403, "account_access_denied");
         }

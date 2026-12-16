@@ -135,7 +135,7 @@ export async function openPiSession({ modelRun, modelRuntime, history, systemPro
   session.agent.streamFunction = (_model, context, options) => compacting
     ? modelRun.stream(context, options, "compaction")
     : modelRun.stream(prepareReasoning(context), options, "reasoning");
-  session.agent.toolExecution = "sequential";
+  session.agent.toolExecution = "parallel";
 
   return {
     session, unsubscribe,
