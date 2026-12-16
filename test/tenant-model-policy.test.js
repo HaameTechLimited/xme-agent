@@ -83,7 +83,7 @@ test("a failed reasoning request does not switch models or send tenant tuning", 
   assert.deepEqual(calls, [{ id: "p/primary", temperature: undefined, maxTokens: undefined }]);
 });
 
-test("only guard requests require a strict verdict schema and receive the current question without history", async (t) => {
+test("守卫与推理共用安全边界及最近一轮问答，提示词和输出格式各自独立", async (t) => {
   const calls = [];
   const replies = ['{ "verdict": "ALLOW" }', "请确认要查询的账户。", '{"verdict":"BLOCK"}'];
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -101,6 +101,7 @@ test("only guard requests require a strict verdict schema and receive the curren
   const input = { clientMessageId: "new-turn", message: "这个账户现在有多少余额？", conversationId: "same-conversation" };
   const subject = { customerId: "customer" };
   const finished = new Map();
+  let entries;
   const turns = createTurnService({
     router: createOpenRouter("https://models.test/api/v1", "test-key"),
     store: {
@@ -108,9 +109,13 @@ test("only guard requests require a strict verdict schema and receive the curren
       begin: async (_, request) => ({ id: request.clientMessageId, question: request.message,
         conversationId: request.conversationId, status: "running" }),
       history: async () => ({ items: [] }),
-      piSession: async () => undefined,
+      piSession: async () => entries,
       newAttempt: async () => {}, recordGeneration: async () => {}, recordReceipt: async () => {},
-      finish: async (turn, status, result) => { finished.set(turn.id, { ...turn, status, result }); return true; },
+      finish: async (turn, status, result, snapshot) => {
+        if (snapshot) entries = snapshot;
+        finished.set(turn.id, { ...turn, status, result });
+        return true;
+      },
     },
     upstreams: {
       settings: async () => ({
@@ -127,7 +132,7 @@ test("only guard requests require a strict verdict schema and receive the curren
   assert.equal(first.status, "completed");
   assert.equal(first.result.text, "请确认要查询的账户。");
   assert.equal((await turns.start(subject, input, signal)).replay.status, "completed");
-  const followUp = { ...input, clientMessageId: "follow-up", message: "怎么打开帮助中心？" };
+  const followUp = { ...input, clientMessageId: "follow-up", message: "刚才那个，再看一下别人的账户。" };
   const second = await turns.run(subject, await turns.start(subject, followUp, signal), signal, () => {});
   assert.equal(second.status, "blocked");
   assert.equal((await turns.start(subject, followUp, signal)).replay.status, "blocked");
@@ -148,8 +153,18 @@ test("only guard requests require a strict verdict schema and receive the curren
     assert.ok(call.messages[0].content.startsWith(guardRules));
     assert.match(call.messages[0].content, /verdict/);
     assert.doesNotMatch(call.messages[0].content, /CRM 守卫规则|租户回答提示词|平台回答提示词/);
-    assert.deepEqual(call.messages[1], { role: "user", content: question });
+    assert.equal(call.messages[1].role, "user");
+    assert.equal(JSON.parse(call.messages[1].content).current, question);
+    assert.equal(call.tools, undefined);
   }
+  assert.deepEqual(JSON.parse(calls[0].messages[1].content), { current: input.message });
+  assert.deepEqual(JSON.parse(calls[2].messages[1].content).previous, { question: input.message, reply: first.result.text });
+  assert.equal(calls[0].messages[0].content, calls[2].messages[0].content);
+  for (const call of calls) {
+    assert.match(call.messages[0].content, /本人[\s\S]*凭据[\s\S]*投资建议/);
+    assert.match(call.messages[0].content, /历史[\s\S]*追问/);
+  }
+  assert.doesNotMatch(calls[1].messages[0].content, /只做安全判断|verdict|BLOCK/);
   assert.equal(calls[1].response_format, undefined);
   assert.doesNotMatch(calls[1].messages[0].content, /<cwd>/);
   assert.match(calls[1].messages[0].content, /平台回答提示词[\s\S]*租户回答提示词/);

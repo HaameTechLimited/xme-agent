@@ -1,19 +1,18 @@
 import { createModelRun, textOf } from "./models.js";
-import { openPiSession, previousQuery } from "./pi-session.js";
+import { guardPrevious, openPiSession, prepareHistory } from "./pi-session.js";
 import { addPreviousQuery, answerPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log } from "./logging.js";
 
-async function generate({ turn, entries, loadKnowledgeTurns, modelRun, router, config, signal, onDelta, onToolCall, tools, saveCheckpoint }) {
+async function generate({ turn, history, modelRun, router, config, signal, onDelta, onToolCall, tools, saveCheckpoint }) {
   const pi = await openPiSession({
     modelRun,
     modelRuntime: await router.sessionRuntime(),
-    entries,
+    history,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
     prepareReasoning: (context) => addPreviousQuery(tools.knowledge.prepare(context), tools.previousQuery),
-    loadKnowledgeTurns: config.tenant.knowledgeEnabled ? loadKnowledgeTurns : undefined,
   });
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
@@ -107,22 +106,23 @@ export function createTurnService({ store, upstreams, router }) {
       try {
         const question = turn.question;
         const modelRun = createModelRun({ turn, subject, periodId: config.periodId, settings: config, signal, store, upstreams, router });
-        const allowed = await modelRun.guard(question);
+        const entries = await store.piSession(turn.conversationId);
+        const history = await prepareHistory(entries, config.tenant.knowledgeEnabled
+          ? (ids) => store.knowledgeTurns(subject, turn.conversationId, ids) : undefined);
+        const tools = createTurnTools({
+          config, signal, question, conversationId: turn.conversationId, previous: history.prior?.data,
+          fetchTool: (name, args, sig) => upstreams.clientTool(subject, name, args, sig),
+          searchKnowledge: (query, sig) => upstreams.searchKnowledge(subject, query, sig),
+          readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
+        });
+        const allowed = await modelRun.guard(question, guardPrevious(history, tools.previousQuery));
         signal.throwIfAborted();
         if (!allowed) {
           status = "blocked";
           result = { text: "这条请求无法处理，请换个问题。" };
         } else {
-          const entries = await store.piSession(turn.conversationId);
-          const tools = createTurnTools({
-            config, signal, question, conversationId: turn.conversationId, previous: previousQuery(entries),
-            fetchTool: (name, args, sig) => upstreams.clientTool(subject, name, args, sig),
-            searchKnowledge: (query, sig) => upstreams.searchKnowledge(subject, query, sig),
-            readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
-          });
           result = await generate({
-            turn, modelRun, router, config, signal, entries, tools,
-            loadKnowledgeTurns: (ids) => store.knowledgeTurns(subject, turn.conversationId, ids),
+            turn, modelRun, router, config, signal, history, tools,
             saveCheckpoint: (entries) => { checkpoint = entries; },
             onToolCall() { preambleLength = emitted.length; },
             onDelta(delta) {

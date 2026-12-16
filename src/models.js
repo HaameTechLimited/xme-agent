@@ -5,12 +5,18 @@ import { stream, streamSimple } from "@earendil-works/pi-ai/api/openai-completio
 import { RequestError } from "./errors.js";
 import { beginModel, failureFields, log, recordCharge, recordTokens, withTrace } from "./logging.js";
 import { isKnownTool } from "./tools.js";
+import { guardPrompt } from "./prompts.js";
 
 const noCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-const textOf = (message) => message?.content.filter(({ type }) => type === "text").map(({ text }) => text).join("") ?? "";
 const validCost = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const decimalCost = (value) => value.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 18 });
 const tokenCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+export function textOf(message) {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  return content?.filter(({ type }) => type === "text").map(({ text }) => text).join("") ?? "";
+}
 
 const guardFormat = {
   type: "json_schema",
@@ -136,7 +142,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
   const guardModel = router.model(settings.guardModel);
   const reasoningModel = router.model(settings.reasoningModel);
 
-  async function attempt(model, context, stage, onEvent, callSignal = signal, maxTokens) {
+  async function attempt(model, context, stage, onEvent, callSignal, { maxTokens, historyMessages }) {
     callSignal.throwIfAborted();
     if (accountingFailure) throw accountingFailure;
     const info = { id: randomUUID(), requestId: turn.id, periodId, stage, modelId: model.id };
@@ -148,9 +154,10 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
       throw error;
     }
     const guard = stage === "guard";
+    // 守卫将历史与本轮合并为一个 JSON，日志按实际问答或查询线索计数，不记录正文。
     const contextMessages = context.messages.filter(({ role }) => role !== "system").length;
     const attemptFields = { stage, attempt_id: info.id, model: model.id, round: beginModel(stage),
-      context_messages: contextMessages, history_messages: guard ? Math.max(0, contextMessages - 1) : undefined,
+      context_messages: contextMessages + (historyMessages ?? 0), history_messages: historyMessages,
       max_output_tokens: maxTokens };
     log.info({ ...attemptFields, event: guard ? "guard.started" : "model.started",
       available_tools: context.tools?.length ?? 0 }, "Model call started");
@@ -251,13 +258,14 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
     reasoningModel,
     get requestFailure() { return requestFailure; },
 
-    async guard(question) {
+    async guard(question, previous) {
       const context = normalizeContext({
-        systemPrompt: settings.platform.guardRules +
-          '\n以上规则决定判定值。最终输出格式以此为准，只返回 {"verdict":"ALLOW"} 或 {"verdict":"BLOCK"}，不加解释。',
-        messages: [{ role: "user", content: question, timestamp: Date.now() }],
+        systemPrompt: guardPrompt(settings),
+        messages: [{ role: "user", content: JSON.stringify({ previous, current: question }), timestamp: Date.now() }],
       });
-      const verdict = await attempt(guardModel, context, "guard", () => {}, signal, 64);
+      const verdict = await attempt(guardModel, context, "guard", () => {}, signal, {
+        maxTokens: 64, historyMessages: previous?.reply ? 2 : previous ? 1 : 0,
+      });
       return verdict === "ALLOW";
     },
 
@@ -275,7 +283,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
           stream.push({ type: "start", partial: event.partial });
         }
         stream.push(event);
-      }, callSignal, maxTokens).then(
+      }, callSignal, { maxTokens }).then(
         (message) => stream.end(message),
         (error) => {
           // Pi can skip failed compaction and continue the answer.
@@ -305,5 +313,3 @@ export async function reconcileAttempts({ store, upstreams, router, reportError 
     }, { request_id: attempt.requestId, attempt_id: attempt.id });
   }
 }
-
-export { textOf };

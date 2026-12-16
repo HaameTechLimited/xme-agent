@@ -1,13 +1,10 @@
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import clientTools from "./mcp-tools.js";
+import { textOf } from "./models.js";
 
 const queryEntry = "xme.private-query";
 const knowledgeEntry = "xme.knowledge-turn";
 const knowledgeHistoryChars = 4096;
-
-export function previousQuery(entries) {
-  const last = entries?.at(-1);
-  return last?.type === "custom" && last.customType === queryEntry ? last.data : undefined;
-}
 
 function conversationPair({ question, answer }, model) {
   return [{ role: "user", content: question, timestamp: 0 }, {
@@ -85,13 +82,40 @@ function restoreSession(cwd, entries) {
   return SessionManager.inMemory(cwd, undefined, [{ ...header, cwd }, ...history]);
 }
 
-export async function openPiSession({ modelRun, modelRuntime, entries, systemPrompt, tools, prepareReasoning, loadKnowledgeTurns }) {
-  const cwd = process.cwd();
+export async function prepareHistory(entries, loadKnowledgeTurns) {
   // 元数据只留最新一份，进入 Pi 前取下，防止对象指纹进入模型消息和压缩摘要。
-  const prior = previousQuery(entries) && entries.at(-1);
-  const history = await knowledgeHistory(prior ? entries.slice(0, -1) : entries, loadKnowledgeTurns);
-  const sessionManager = restoreSession(cwd, history.entries);
-  const safeBase = snapshot(sessionManager);
+  const last = entries?.at(-1);
+  const prior = last?.type === "custom" && last.customType === queryEntry ? last : undefined;
+  const { entries: branch, turns } = await knowledgeHistory(prior ? entries.slice(0, -1) : entries, loadKnowledgeTurns);
+  const sessionManager = restoreSession(process.cwd(), branch);
+  return { sessionManager, safeBase: snapshot(sessionManager), turns, prior };
+}
+
+function guardDialogue(question, reply) {
+  if (!question || !reply) return;
+  return { question: question.slice(0, 256).toWellFormed(), reply: reply.slice(0, 1024).toWellFormed() };
+}
+
+export function guardPrevious({ safeBase, turns, prior }, authorizedQuery) {
+  // 仅使用按当前权限校验过的查询类型，原始参数、对象指纹和工具结果均不发给守卫。
+  if (prior && !prior.data.carried) {
+    const topic = clientTools.find(tool => tool.name === authorizedQuery?.tool)?.label;
+    return topic && { topic, type: authorizedQuery.type };
+  }
+  const last = safeBase.at(-1);
+  if (last.customType === knowledgeEntry) {
+    const { question, answer } = turns.get(last.details.requestId);
+    return guardDialogue(question, answer);
+  }
+  const user = safeBase.at(-2)?.message;
+  if (user?.role === "user" && last.message?.role === "assistant") {
+    return guardDialogue(textOf(user), textOf(last.message));
+  }
+}
+
+export async function openPiSession({ modelRun, modelRuntime, history, systemPrompt, tools, prepareReasoning }) {
+  const cwd = process.cwd();
+  const { sessionManager, safeBase, prior } = history;
 
   const settingsManager = SettingsManager.inMemory({
     // 32K 窗口需给 Pi 默认保留的 20K 近期上下文留足空间。
@@ -150,7 +174,8 @@ export async function openPiSession({ modelRun, modelRuntime, entries, systemPro
         safe = restoreSession(cwd, checkpoint ?? safeBase);
         if (!usesPrivateData) safe.appendCustomMessageEntry(knowledgeEntry, "", false, { requestId: knowledgeRequestId });
       }
-      if (query) safe.appendCustomEntry(queryEntry, query);
+      // 最近的私有对象可以跨轮沿用，但不能把它当成刚结束的普通问答。
+      if (query) safe.appendCustomEntry(queryEntry, usesPrivateData ? query : { ...query, carried: true });
       return snapshot(safe);
     },
   };

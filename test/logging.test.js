@@ -89,6 +89,7 @@ test("chat records BLOCK separately from invalid verdicts and redacts request an
     store: {
       existing: async () => undefined,
       begin: async (_, input) => ({ id: randomUUID(), conversationId: randomUUID(), status: "running", question: input.message }),
+      piSession: async () => undefined,
       newAttempt: async () => {}, recordReceipt: async () => {}, finish: async () => true,
     },
     upstreams: {

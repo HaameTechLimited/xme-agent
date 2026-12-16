@@ -681,6 +681,9 @@ integration("私有追问只按本轮重新获取的账户列表选择，重启�
   const next = await chat(question("它最近的资金流水呢？", conversationId));
   assert.equal(next.events.at(-1).event, "done");
   assert.doesNotMatch(JSON.stringify(state.models[count].messages), /get_trading_accounts|secret-note|2048/);
+  assert.deepEqual(guardInput(state.models[count]), {
+    previous: { topic: "交易账户" }, current: "它最近的资金流水呢？",
+  });
   const initial = JSON.stringify(state.models[count + 1].messages);
   for (const body of state.models.slice(count + 1)) {
     assert.deepEqual(body.messages[0], state.models[1].messages[0]);
@@ -712,6 +715,9 @@ integration("已选钱包和查询日期仅供当前授权内的追问，停用�
   state.wallets = [{ id: "another", currency: "USD", balance: "5.00" }, { id: "wallet-1", currency: "USD", balance: "19.00" }];
   state.modelTools = [listWallets];
   await chat(question("这个钱包现在的余额呢？", conversationId));
+  assert.deepEqual(guardInput(state.models.at(-3)), {
+    current: "这个钱包现在的余额呢？", previous: { topic: "资金流水", type: "wallet" },
+  });
   const initial = JSON.stringify(state.models.at(-2).messages);
   assert.match(initial, /get_fund_flows/);
   assert.match(initial, /2026-12-01 00:00:00/);
@@ -720,6 +726,7 @@ integration("已选钱包和查询日期仅供当前授权内的追问，停用�
   assert.deepEqual(wallets.filter((row) => row.previousSelection).map(({ id }) => id), ["wallet-1"]);
   state.platformSettings[tenant] = { ...settings, toolNames: [] };
   await chat(question("再次查询", conversationId));
+  assert.deepEqual(guardInput(state.models.at(-2)), { current: "再次查询" });
   assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /get_wallets|wallet-1|2026-12-01/);
 });
 
@@ -956,6 +963,7 @@ integration("重启后恢复当前会话的 Pi 快照，新会话从当前问题
 
   await restart();
   assert.equal((await chat(question("同一个页面怎么返回？", conversationId))).events.at(-1).event, "done");
+  assert.deepEqual(guardInput(state.models.at(-2)).previous, { question: "页面入口在哪里？", reply: deltaText(initial) });
   assert.match(JSON.stringify(state.models.at(-1).messages), /页面入口在哪里/);
   assert.deepEqual(state.models.at(-1).messages.find(({ role }) => role === "assistant").reasoning_details, [answerSignature]);
   assert.equal((await chat(question("开启一个无关的新会话"))).events.at(-1).event, "done");
@@ -1177,7 +1185,7 @@ integration("每轮使用平台和租户配置快照，下一轮读取新版且�
   const [guardPrompt, questionMessage] = JSON.parse(promptMessages(state, guardModel)[0]);
   assert.match(guardPrompt.content, /^平台守卫规约[\s\S]*verdict/);
   assert.doesNotMatch(guardPrompt.content, /租户甲|租户乙/);
-  assert.deepEqual(questionMessage, { role: "user", content: "怎么打开帮助中心？" });
+  assert.deepEqual(questionMessage, { role: "user", content: JSON.stringify({ current: "怎么打开帮助中心？" }) });
   assert.match(promptMessages(state, reasoningModel)[0], /平台答复规约.*租户甲旧口径/);
   const retried = await chat(question("继续说明", last.data.conversationId));
   assert.equal(retried.events.at(-1).event, "done");
@@ -1206,6 +1214,39 @@ const wireQuestion = "电汇入金需要哪些步骤？";
 const wireAnswer = "1. 进入入金页面。\n2. 选择入金账号，指定目标钱包或交易账号。\n3. 核对收款账户。";
 const wireSearch = { name: "search_knowledge", parameters: { query: "电汇入金" } };
 
+function guardInput(request) {
+  assert.equal(request.model, guardModel);
+  assert.deepEqual(request.messages.map(m => m.role), ["system", "user"]);
+  assert.equal(request.tools, undefined);
+  return JSON.parse(request.messages[1].content);
+}
+
+test("守卫和推理共用一次历史读取，区分最近的知识问答和沿用的账户线索", async (t) => {
+  const { state, chat, runtime } = await fixture(t);
+  const logs = captureTrace(t);
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "private-knowledge" }];
+  state.modelTools = [listWallets];
+  const first = await chat(question("查钱包余额 private-wallet"));
+  const { conversationId } = first.events.at(-1).data;
+
+  state.modelTools = [wireSearch];
+  state.answerText = wireAnswer;
+  await chat(question(wireQuestion, conversationId));
+  const load = t.mock.method(runtime.store, "knowledgeTurns");
+  state.modelTools = [];
+  const current = "详细聊聊第三步";
+  const followUp = question(current, conversationId);
+  const reply = await chat(followUp);
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.deepEqual(guardInput(state.models.at(-2)), { previous: { question: wireQuestion, reply: wireAnswer }, current });
+  assert.match(JSON.stringify(state.models.at(-1).messages), /选择入金账号[\s\S]*get_wallets/);
+  await chat(followUp);
+  assert.equal(load.mock.callCount(), 1);
+  assert.deepEqual(logs.filter(e => e.event === "guard.completed").map(e => e.history_messages), [0, 1, 2]);
+  assert.doesNotMatch(JSON.stringify(logs), /电汇入金|选择入金账号|详细聊聊第三步/);
+});
+
 integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解释第二步，检索材料仅当轮可见", async ({ chat, pool, state, restart }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.knowledge[tenant] = [{ ...helpPage, excerpt: "旧预览材料，含流程全文" }];
@@ -1226,7 +1267,10 @@ integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解�
   const second = await chat(question(followup, conversationId));
   assert.equal(second.events.at(-1).event, "done");
   const [guard, initial, afterSearch, afterRead] = state.models.slice(-4);
-  assert.doesNotMatch(JSON.stringify(guard), /电汇入金|选择入金账号/);
+  assert.match(guard.messages[1].content, /选择入金账号/);
+  assert.deepEqual(guardInput(guard), { previous: { question: wireQuestion, reply: wireAnswer }, current: followup });
+  assert.doesNotMatch(JSON.stringify(guard), /旧预览材料|knowledge:1|reasoning\.encrypted/);
+  assert(!JSON.stringify(guard).includes(requestId));
   assert.deepEqual(initial.messages.slice(1), [
     { role: "user", content: wireQuestion }, { role: "assistant", content: wireAnswer },
     { role: "user", content: [{ type: "text", text: followup }] },
@@ -1242,6 +1286,9 @@ integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解�
   state.modelTools = [];
   const next = await chat(question("那第三步呢？", conversationId));
   assert.equal(next.events.at(-1).event, "done");
+  assert.deepEqual(guardInput(state.models.at(-2)), {
+    previous: { question: followup, reply: state.answerText }, current: "那第三步呢？",
+  });
   assert.deepEqual(state.models.at(-1).messages.slice(1).map(m => m.content),
     [wireQuestion, wireAnswer, followup, state.answerText, [{ type: "text", text: "那第三步呢？" }]]);
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /旧预览材料|新版指南|新正文只应当轮可见|knowledge:1/);
@@ -1251,6 +1298,7 @@ integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解�
   }
   assert.equal(state.models.at(-1).messages[2].content, wireAnswer);
   await chat(question("第二步呢？"));
+  assert.deepEqual(guardInput(state.models.at(-2)), { current: "第二步呢？" });
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /电汇入金|选择入金账号/);
 });
 
@@ -1265,6 +1313,7 @@ integration("私有查询和知识检索混用时，追问不恢复私有问答�
   state.modelTools = [];
   const next = await chat(question("然后呢？", first.events.at(-1).data.conversationId));
   assert.equal(next.events.at(-1).event, "done");
+  assert.deepEqual(guardInput(state.models.at(-2)), { previous: { topic: "钱包" }, current: "然后呢？" });
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /查余额并介绍|我的余额|1250\.00|wallet-1|电汇说明原文|详细内容未保留/);
 });
 
@@ -1284,6 +1333,9 @@ integration("知识问答指针按客户、会话和完成状态校验，超长�
   state.modelTools = [];
   state.answerText = "请选择目标钱包或交易账号。";
   assert.equal((await chat(question("第二步呢？", conversationId))).events.at(-1).event, "done");
+  const { previous } = guardInput(state.models.at(-2));
+  assert(previous.reply.startsWith(wireAnswer));
+  assert(previous.reply.length <= 1024);
   const [, ask, reply] = state.models.at(-1).messages;
   assert.equal(ask.content, wireQuestion);
   assert(reply.content.startsWith(wireAnswer));
@@ -1499,6 +1551,7 @@ integration("主模型先搜索再按需续读，片段只出现在当轮工具�
   state.answerText = "请查看您的帮助页。";
   const next = await chat(question("还能怎样打开？", first.events.at(-1).data.conversationId));
   assert.equal(next.events.at(-1).event, "done");
+  assert.deepEqual(guardInput(state.models.at(-2)), { current: "还能怎样打开？" });
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /甲租户内部渠道|蓝鲸入口|search_knowledge|read_knowledge/);
   assert.equal(state.searches.length, 1);
 
