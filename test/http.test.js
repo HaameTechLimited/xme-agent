@@ -389,7 +389,7 @@ integration("工具调用被截断时不执行工具或继续推理", async ({ c
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
 });
 
-test("模型限流、知识库失败及结算失败分别定位，未确认费用不计入汇总", async (t) => {
+test("提问限流、知识库失败及结算失败分别定位，未确认费用不计入汇总", async (t) => {
   const { state, chat } = await fixture(t);
   const logs = captureTrace(t);
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
@@ -410,6 +410,7 @@ test("模型限流、知识库失败及结算失败分别定位，未确认费�
   state.settings = { ...settings, limits: { perMinute: 1, perDay: 1 } };
   await chat(question("private-query"));
   assert.equal(logs.find((row) => row.event === "model.rejected")?.error_code, "agent_rate_limited");
+  assert.equal(logs.at(-1).guard_calls, 0);
   assert.equal(logs.at(-1).reasoning_calls, 0);
 });
 
@@ -903,24 +904,99 @@ integration("并行重送只启动一轮守卫", async ({ chat, state }) => {
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel]);
 });
 
-integration("开关在守卫前检查，只有后续模型调用计入用户限流", async ({ chat, state, pool }) => {
+// 固定数据库时钟，避免跨分钟造成频控用例偶发失败。
+async function fixedMinute(pool) {
+  const sql = "SET timestamp = 1797390030";
+  pool.on("connection", connection => connection.query(sql));
+  await pool.query(sql);
+}
+
+async function assertQuestionCount(pool, minute, day, customerId = customer) {
+  const [[rate]] = await pool.execute("SELECT minute_count, day_count FROM xme_agent_rate WHERE customer_id = ?", [customerId]);
+  assert.deepEqual(rate, { minute_count: minute, day_count: day });
+}
+
+integration("被守卫拦截也算一次提问，重放不计数，日限额用尽后不再调用或结算守卫", async ({ chat, state, pool }) => {
+  await fixedMinute(pool);
   state.settings = { ...settings, enabled: false };
   assert.equal((await chat(question("查询余额"))).status, 403);
   assert.equal(state.models.length, 0);
-  state.settings = { ...settings, limits: { perMinute: 1, perDay: 1 } };
+  state.settings = { ...settings, limits: { perMinute: 2, perDay: 2 } };
   state.guardReply = '{"verdict":"BLOCK"}';
-  assert.equal((await chat(question("帮我执行提现"))).events.at(-1).event, "blocked");
+  const blocked = question("帮我执行提现");
+  assert.equal((await chat(blocked)).events.at(-1).event, "blocked");
+  assert.equal((await chat(blocked)).events.at(-1).event, "blocked");
+  await assertQuestionCount(pool, 1, 1);
   state.guardReply = '{"verdict":"ALLOW"}';
   assert.equal((await chat(question("查询余额"))).events.at(-1).event, "done");
+  await pool.query("UPDATE xme_agent_rate SET minute_bucket = minute_bucket - 1");
   const refused = await chat(question("请说明后续步骤"));
+  assert.equal(refused.status, 200);
+  assert.equal(refused.events.at(-1).event, "error");
   assert.equal(refused.events.at(-1).data.code, "agent_rate_limited");
-  assert.deepEqual(modelNames(state), [guardModel, guardModel, reasoningModel, guardModel]);
-  const [[rate]] = await pool.query("SELECT minute_count, day_count FROM xme_agent_rate");
-  assert.deepEqual(rate, { minute_count: 1, day_count: 1 });
-  assert.deepEqual([...state.charges.values()].map(({ stage }) => stage), ["guard", "guard", "reasoning", "guard"]);
+  assert.deepEqual(modelNames(state), [guardModel, guardModel, reasoningModel]);
+  await assertQuestionCount(pool, 2, 2);
+  assert.deepEqual([...state.charges.values()].map(({ stage }) => stage), ["guard", "guard", "reasoning"]);
 });
 
-integration("Pi 连续七次调用工具后，第八次推理能完成回答且每次模型请求均已结算", async ({ chat, state, pool }) => {
+integration("并发会话按客户共享提问限额，守卫故障也计一次，其他客户独立计数", async ({ chat, state, pool }) => {
+  await fixedMinute(pool);
+  state.settings = { ...settings, limits: { perMinute: 1, perDay: 10 } };
+  state.guardReply = '{"verdict":"BLOCK"}';
+  const messages = [question("帮我提现"), question("帮我转账")];
+  const replies = await Promise.all(messages.map(input => chat(input)));
+  assert.deepEqual(replies.map(reply => reply.events.at(-1).event).sort(), ["blocked", "error"]);
+  const rejected = replies.findIndex(reply => reply.events.at(-1).event === "error");
+  assert.equal(replies[rejected].events.at(-1).data.code, "agent_rate_limited");
+  assert.equal((await chat(messages[rejected])).events.at(-1).data.code, "agent_rate_limited");
+  await assertQuestionCount(pool, 1, 1);
+  assert.equal(state.charges.size, 1);
+  state.guardReply = "invalid";
+  const headers = { "X-Customer-Id": "another-customer" };
+  assert.equal((await chat(question("查询余额"), headers)).events.at(-1).data.code, "guard_unavailable");
+  assert.equal((await chat(question("再试一次"), headers)).events.at(-1).data.code, "agent_rate_limited");
+  await assertQuestionCount(pool, 1, 1, "another-customer");
+  assert.deepEqual(modelNames(state), [guardModel, guardModel]);
+  const [attempts] = await pool.query("SELECT stage FROM xme_agent_model_attempt");
+  assert.deepEqual(attempts.map(row => row.stage), ["guard", "guard"]);
+});
+
+integration("分钟上限为一次时工具续跑正常，跨分钟只重置分钟提问次数", async ({ chat, state, pool }) => {
+  await fixedMinute(pool);
+  state.settings = { ...settings, limits: { perMinute: 1, perDay: 10 } };
+  state.modelTools = [listAccounts];
+  assert.equal((await chat(question("查交易账户"))).events.at(-1).event, "done");
+  const refused = question("继续");
+  assert.equal((await chat(refused)).events.at(-1).data.code, "agent_rate_limited");
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel]);
+  await pool.query("UPDATE xme_agent_rate SET minute_bucket = minute_bucket - 1");
+  assert.equal((await chat(refused)).events.at(-1).data.code, "agent_rate_limited");
+  state.guardReply = '{"verdict":"BLOCK"}';
+  assert.equal((await chat(question("转账"))).events.at(-1).event, "blocked");
+  await assertQuestionCount(pool, 1, 2);
+});
+
+integration("守卫记录写入失败时回滚提问计数，跨日续跑不占新窗口次数", async ({ runtime, pool }) => {
+  await fixedMinute(pool);
+  const limits = { perMinute: 2, perDay: 2 };
+  const record = (stage, id = randomUUID()) => runtime.store.newAttempt({
+    id, stage, requestId: randomUUID(), periodId: "current", modelId: stage === "guard" ? guardModel : reasoningModel,
+  }, { customerId: customer }, limits);
+  const first = randomUUID();
+  await record("guard", first);
+  await record("reasoning");
+  await assert.rejects(record("guard", first), { code: "ER_DUP_ENTRY" });
+  await assertQuestionCount(pool, 1, 1);
+  await record("guard");
+  await pool.query("UPDATE xme_agent_rate SET minute_bucket = minute_bucket - 1440, day_bucket = day_bucket - 1");
+  await record("compaction");
+  await record("reasoning");
+  await record("guard");
+  await assertQuestionCount(pool, 1, 1);
+});
+
+integration("七次工具调用和八次推理只算一次提问，九次模型调用逐笔结算", async ({ chat, state, pool }) => {
+  state.settings = { ...settings, limits: { perMinute: 1, perDay: 1 } };
   state.modelTools = Array(7).fill(listAccounts);
   const reply = await chat(question("解释尾号 2048 的交易账户余额"));
   assert.equal(reply.events.at(-1).event, "done");
@@ -929,17 +1005,20 @@ integration("Pi 连续七次调用工具后，第八次推理能完成回答且�
   const [attempts] = await pool.query("SELECT attempt_id FROM xme_agent_model_attempt WHERE charged_at IS NOT NULL ORDER BY id");
   assert.equal(attempts.length, 9);
   assert.deepEqual(attempts.map(({ attempt_id }) => attempt_id), [...state.charges.keys()]);
+  await assertQuestionCount(pool, 1, 1);
 });
 
-integration("同一轮工具续跑超出限额时拦截且不写模型账本", async ({ chat, state, pool }) => {
-  state.modelTools = [listAccounts];
-  state.settings = { ...settings, limits: { perMinute: 1, perDay: 1 } };
-  const reply = await chat(question("解释尾号 2048 的交易账户余额"));
-  assert.equal(reply.events.at(-1).data.code, "agent_rate_limited");
-  assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
-  assert.equal(state.clientToolCalls.length, 1);
-  const [attempts] = await pool.query("SELECT stage FROM xme_agent_model_attempt ORDER BY id");
-  assert.deepEqual(attempts.map(({ stage }) => stage), ["guard", "reasoning"]);
+integration("同会话新追问单独计次，成功消息重送和超限拒绝均不新增模型流水", async ({ chat, state, pool }) => {
+  await fixedMinute(pool);
+  state.settings = { ...settings, limits: { perMinute: 2, perDay: 2 } };
+  const first = question("入金步骤");
+  const { conversationId } = (await chat(first)).events.at(-1).data;
+  assert.equal((await chat(first)).events.at(-1).event, "done");
+  assert.equal((await chat(question("第二步呢", conversationId))).events.at(-1).event, "done");
+  assert.equal((await chat(question("还有呢", conversationId))).events.at(-1).data.code, "agent_rate_limited");
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel, guardModel, reasoningModel]);
+  assert.equal(state.charges.size, 4);
+  await assertQuestionCount(pool, 2, 2);
 });
 
 function assertConversationOnly(entries) {
@@ -1021,6 +1100,8 @@ async function seedLongSession(pool, conversationId, tail) {
 }
 
 integration("Pi 原生自动压缩单独结算费用，摘要写入 MySQL 并供续接", async ({ chat, state, pool, restart }) => {
+  await fixedMinute(pool);
+  state.settings = { ...settings, limits: { perMinute: 3, perDay: 3 } };
   const initial = await chat(question("如何打开帮助页？"));
   assert.equal(initial.events.at(-1).event, "done");
   const { conversationId } = initial.events.at(-1).data;
@@ -1044,6 +1125,7 @@ integration("Pi 原生自动压缩单独结算费用，摘要写入 MySQL 并供
   await restart();
   assert.equal((await chat(question("请补充入口的说明", conversationId))).events.at(-1).event, "done");
   assert(JSON.stringify(state.models.at(-1).messages).includes("已压缩旧对话"));
+  await assertQuestionCount(pool, 3, 3);
 });
 
 integration("压缩与推理使用同一模型，轮次中断后续接已保存的摘要", async ({ chat, pool, state }) => {

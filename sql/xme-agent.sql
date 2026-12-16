@@ -31,9 +31,9 @@ CREATE TABLE IF NOT EXISTS xme_agent_rate (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT '自增主键',
     customer_id VARCHAR(64) COLLATE utf8mb3_bin NOT NULL COMMENT '限流对应的客户标识',
     minute_bucket BIGINT NOT NULL COMMENT '当前 UTC 分钟窗口编号',
-    minute_count INT NOT NULL COMMENT '分钟窗口内计入限流的模型调用次数',
+    minute_count INT NOT NULL COMMENT '分钟窗口内的客户提问次数',
     day_bucket BIGINT NOT NULL COMMENT '当前 UTC 日窗口编号',
-    day_count INT NOT NULL COMMENT '日窗口内计入限流的模型调用次数',
+    day_count INT NOT NULL COMMENT '日窗口内的客户提问次数',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间（UTC）',
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间（UTC）',
     UNIQUE KEY uk_rate_customer (customer_id)

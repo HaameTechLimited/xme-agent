@@ -241,7 +241,8 @@ export class AgentStore {
       INSERT INTO xme_agent_model_attempt(attempt_id, request_id, period_id, stage, model_id)
       VALUES (?, ?, ?, ?, ?)
     `, [id, requestId, periodId, stage, modelId]);
-    if (stage === "guard") return insert(this.pool);
+    // 每条新提问只在调用守卫前计一次，推理、工具续跑和压缩仍逐次记账。
+    if (stage !== "guard") return insert(this.pool);
     return this.transaction(async (db) => {
       await this.checkRate(db, subject, limits);
       return insert(db);
