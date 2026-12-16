@@ -103,6 +103,16 @@ function explicitRow(name, question, rows) {
   return new Set(labels).size === 1 && matches.length === 1 ? matches[0] : null;
 }
 
+// 只预取明确沿用对象的私有追问。钱包余额一次列表查询即可，无需提前读取。
+function followsSelection(hint, question) {
+  if (!hint?.selected || /\d{4}|另一个|换成|改查|全部|所有|\b(?:another|other|all)\b/i.test(question)) return false;
+  if (!/它|(?:这|那|该|刚才|上一个)(?:个|的)?(?:交易)?(?:账户|账号|钱包)|\b(?:it|its|(?:this|that|same) (?:account|wallet))\b/i.test(question)) return false;
+  if (hint.listTool === WALLETS && /账户|账号|\baccount\b/i.test(question)) return false;
+  if (hint.listTool === TRADING && /钱包|\bwallet\b/i.test(question)) return false;
+  return /流水|明细|入金|出金|转账|\b(?:flows?|transactions?|deposits?|withdrawals?)\b/i.test(question)
+    || (hint.listTool === TRADING && /余额|净值|持仓|挂单|成交|\b(?:balance|equity|positions?|orders?)\b/i.test(question));
+}
+
 function createQueryContext({ previous, conversationId, question, enabled }) {
   // 只在当前会话内用指纹匹配本轮授权列表。
   const key = (name, id) => id ? createHash("sha256").update(JSON.stringify([conversationId, name, id])).digest("base64url") : undefined;
@@ -116,22 +126,29 @@ function createQueryContext({ previous, conversationId, question, enabled }) {
   let candidate;
   let last;
 
+  function listSelection(name, data) {
+    const rowKey = (row) => key(name, name === TRADING ? row.accountRef : row.id);
+    const matches = lookup === name && priorKey ? data.filter((row) => rowKey(row) === priorKey) : [];
+    const explicit = explicitRow(name, question, data);
+    const match = matches.length === 1 && (explicit === undefined || explicit === matches[0]) ? matches[0] : undefined;
+    // 撤权后即使只剩一个同尾号账户或同币种钱包，也不能自动切换。
+    const fallback = lookup === name ? match : data.length === 1 && data[0];
+    const row = explicit === undefined ? fallback : explicit;
+    return { match, selection: row ? rowKey(row) : undefined };
+  }
+
   return {
     hint: prior && lookup ? { ...prior, listTool: lookup, selected: Boolean(priorKey) } : prior,
+    listSelection,
     record(tool, parameters, data) {
       last = queryIntent(tool, parameters);
       const name = listTool(last);
       if (!name) return;
       scopes.add(name);
       if (tool === name && Array.isArray(data)) {
-        const rowKey = (row) => key(name, name === TRADING ? row.accountRef : row.id);
-        const matches = lookup === name && priorKey ? data.filter((row) => rowKey(row) === priorKey) : [];
-        const explicit = explicitRow(name, question, data);
-        if (matches.length === 1 && (explicit === undefined || explicit === matches[0])) matches[0].previousSelection = true;
-        // 撤权后即使只剩一个同尾号账户或同币种钱包，也不能自动切换。
-        const fallback = lookup === name ? matches : data;
-        const row = explicit === undefined ? (fallback.length === 1 ? fallback[0] : null) : explicit;
-        candidate = row ? rowKey(row) : undefined;
+        const { match, selection } = listSelection(name, data);
+        if (match) match.previousSelection = true;
+        candidate = selection;
       } else {
         const id = name === TRADING ? parameters.accountRef ?? parameters.accountId : parameters.walletId;
         // 省略 walletId 表示全部钱包。
@@ -299,7 +316,12 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
   const knowledge = createKnowledgeContext(searchKnowledge, readKnowledge);
   let failure;
   let usedPrivateData = false;
-  const read = orderedReads(fetchTool);
+  let currentList;
+  let currentSelection;
+  const shouldPrefetch = !previous?.carried && !config.tenant.matchedQaRef && followsSelection(context.hint, question);
+  const fetchCurrent = (name, args, sig) => currentList && name === context.hint.listTool && !Object.keys(args).length
+    ? currentList : fetchTool(name, args, sig);
+  const read = orderedReads(fetchCurrent);
   const available = clientTools.filter(({ name }) => enabled(name));
   if (config.tenant.knowledgeEnabled) available.push(...knowledgeTools);
   const definitions = available.map((tool) => ({
@@ -332,6 +354,18 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
   return {
     definitions,
     previousQuery: context.hint,
+    shouldPrefetch,
+    async prefetchSelection() {
+      if (!shouldPrefetch) return;
+      const tool = context.hint.listTool;
+      currentList = await fetchTool(tool, {}, signal);
+      const { match } = context.listSelection(tool, currentList);
+      if (!match) return;
+      usedPrivateData = true;
+      currentSelection = tool === TRADING ? { accountRef: match.accountRef } : { walletId: match.id };
+      references.set(JSON.stringify([tool, {}]), { tool, parameters: {}, ids: resultIds([match]) });
+    },
+    get reasoningQuery() { return currentSelection ? { ...context.hint, currentSelection } : context.hint; },
     get query() { return context.query; },
     get usesPrivateData() { return usedPrivateData; },
     knowledge,

@@ -12,7 +12,7 @@ async function generate({ turn, history, modelRun, router, config, signal, onDel
     history,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
-    prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.previousQuery, tools.knowledge.matchedQa),
+    prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.reasoningQuery, tools.knowledge.matchedQa),
   });
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
@@ -134,6 +134,7 @@ export function createTurnService({ store, upstreams, router }) {
             log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!tools.knowledge.matchedQa },
               "Exact QA lookup completed");
           }
+          if (tools.shouldPrefetch) await tools.prefetchSelection();
           result = await generate({
             turn, modelRun, router, config, signal, history, tools,
             saveCheckpoint: (entries) => { checkpoint = entries; },

@@ -47,6 +47,47 @@ async function simulate(calls, previous, { question = "继续", conversationId =
 const list = ["get_trading_accounts", {}, accounts];
 const detail = (row) => ["get_trading_accounts", { accountRef: row.accountRef }, row];
 
+test("追问流水只注入本轮唯一授权的对象引用，守卫和会话不接收引用，重调列表复用本轮结果", async () => {
+  const { query: previous } = await simulate([detail(accounts[0])]);
+  let reads = 0;
+  const tools = createTurnTools({ config, signal, previous, conversationId: "one", question: "它最近的资金流水呢？",
+    fetchTool: async (name, args) => {
+      assert.equal(name, list[0]);
+      assert.deepEqual(args, {});
+      reads++;
+      return [{ ...accounts[1], account: "***2048" }, accounts[0]];
+    } });
+  assert.equal(tools.shouldPrefetch, true);
+  await tools.prefetchSelection();
+  assert.deepEqual(tools.reasoningQuery.currentSelection, { accountRef: "A" });
+  assert.equal(tools.previousQuery.currentSelection, undefined);
+  assert.deepEqual(tools.query, previous);
+  assert.equal(tools.usesPrivateData, true);
+  assert.deepEqual(tools.references, [{ tool: list[0], parameters: {}, ids: ["A"] }]);
+  const result = await tools.definitions.find(t => t.name === list[0]).execute("retry", {});
+  assert.equal(JSON.parse(result.content[0].text)[1].previousSelection, true);
+  assert.equal(reads, 1);
+});
+
+test("钱包追问不预取其他话题或已停用工具，撤权或重复引用不猜测", async () => {
+  const wallet = { id: "wallet-1", currency: "USD", balance: "123.45" };
+  const { query: previous } = await simulate([["get_wallets", {}, [wallet]]]);
+  const options = { config, signal, previous, conversationId: "one", question: "这个钱包的流水呢？" };
+  for (const change of [{ question: "这个入金流程呢？" }, { question: "这个账户的交易明细呢？" },
+    { question: "改查另一个钱包流水" }, { config: { tenant: { toolNames: [] }, platform: {} } }]) {
+    const tools = createTurnTools({ ...options, ...change, fetchTool: assert.fail });
+    assert.equal(tools.shouldPrefetch, false);
+    await tools.prefetchSelection();
+  }
+  for (const rows of [[wallet], [{ ...wallet, id: "other" }], [wallet, wallet]]) {
+    const tools = createTurnTools({ ...options, fetchTool: async () => rows });
+    await tools.prefetchSelection();
+    assert.deepEqual(tools.reasoningQuery.currentSelection, rows[0] === wallet && rows.length === 1
+      ? { walletId: "wallet-1" } : undefined);
+    assert.doesNotMatch(JSON.stringify(tools.reasoningQuery), /123\.45|other/);
+  }
+});
+
 test("仅保留最近明确选中的对象，列表多选、多个明细、会话切换和停用工具均不猜测", async () => {
   const first = await simulate([list, detail(accounts[0])]);
   const switched = await simulate([list, detail(accounts[1])], first.query);

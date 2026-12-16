@@ -677,11 +677,10 @@ integration("私有追问只按本轮重新获取的账户列表选择，重启�
   state.answerText = "已查询最新流水";
   // 模型必须从真实请求中的上下文找到对象，不能预先指定第二轮的账户。
   state.modelTools = (messages, round) => {
-    if (!round && JSON.stringify(messages).includes("get_trading_accounts")) return listAccounts;
-    if (round === 1) {
-      const selected = JSON.parse(messages.at(-1).content).find((item) => item.previousSelection);
-      if (selected) return { name: "get_fund_flows", parameters: { type: "trading", accountId: selected.accountRef } };
-    }
+    if (round) return;
+    const hint = JSON.parse(messages.at(-1).content[1].text.split("：").at(-1));
+    if (!hint.currentSelection) return listAccounts;
+    return { name: "get_fund_flows", parameters: { type: "trading", accountId: hint.currentSelection.accountRef } };
   };
   const next = await chat(question("它最近的资金流水呢？", conversationId));
   assert.equal(next.events.at(-1).event, "done");
@@ -698,7 +697,9 @@ integration("私有追问只按本轮重新获取的账户列表选择，重启�
     assert.equal(user.content[0].text, "它最近的资金流水呢？");
     assert.match(user.content[1].text, /"listTool":"get_trading_accounts"/);
   }
-  assert.doesNotMatch(initial, /secret-note|本轮专有回答|1250\.00|account-1|2048/);
+  assert.doesNotMatch(initial, /secret-note|本轮专有回答|1250\.00|other|2048/);
+  assert.equal(state.models.length - count, 3);
+  assert.match(initial, /account-1/);
   const used = state.clientToolCalls.filter(({ tool }) => tool === "get_fund_flows");
   assert.deepEqual(used.map(({ parameters }) => parameters.accountId), ["account-1", "account-1"]);
 
@@ -1158,7 +1159,7 @@ integration("受限查询的对象不进入压缩模型，压缩后推理中断�
   state.modelTools = [];
   state.routerFailure = "stream";
   const failed = await chat(question("它的交易明细呢？", conversationId));
-  assert.equal(failed.events.at(-1).event, "interrupted");
+  assert.deepEqual(failed.events.map(e => e.event), ["error"]);
   const summaries = state.models.filter(isSummaryRequest);
   assert(summaries.length > 0);
   assert(!JSON.stringify(summaries).includes(metadata.data.selection));
