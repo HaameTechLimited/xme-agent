@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createAssistantMessageEventStream, InMemoryCredentialStore, normalizeContext } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+import { stream, streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { RequestError } from "./errors.js";
 import { beginModel, failureFields, log, recordCharge, recordTokens, withTrace } from "./logging.js";
 import { isKnownTool } from "./tools.js";
@@ -54,7 +54,9 @@ export function createOpenRouter(baseUrl, apiKey) {
 
     send(model, context, { stage, conversationId, signal, maxTokens, captureGeneration, captureUsage, captureResponse }) {
       const guard = stage === "guard";
-      return streamSimple(model, context, {
+      // streamSimple 会自动补上 model.maxTokens，主模型的输出上限交给上游。
+      const sendStream = stage === "reasoning" ? stream : streamSimple;
+      return sendStream(model, context, {
         apiKey, signal, maxTokens, maxRetries: 0, cacheRetention: "none",
         // Pi 在关闭显式缓存时不转发 sessionId，单独为主模型设置 OpenRouter 路由亲和。
         headers: stage === "reasoning" ? { "x-session-id": conversationId } : undefined,
@@ -265,7 +267,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, stor
       const reasoning = stage === "reasoning";
       if (reasoning) requestFailure = undefined;
       let started = false;
-      const maxTokens = reasoning ? 800 : options?.maxTokens ?? reasoningModel.maxTokens;
+      const maxTokens = reasoning ? undefined : options?.maxTokens ?? reasoningModel.maxTokens;
       void attempt(reasoningModel, context, stage, (event) => {
         if (event.type !== "text_delta") return;
         if (!started) {

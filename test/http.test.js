@@ -16,7 +16,7 @@ import { createUpstreams } from "../src/upstreams.js";
 const databaseUrl = process.env.XME_TEST_DATABASE_URL;
 assert.ok(databaseUrl, "Set XME_TEST_DATABASE_URL to a dedicated xme_agent_test database");
 const guardModel = "deepseek/deepseek-v4.1-flash-1214";
-const reasoningModel = "google/gemini-4-hydrogen";
+const reasoningModel = "google/gemini-3.8-flash";
 const toolSignature = {
   type: "reasoning.encrypted", id: "call-0", index: 0, data: "dG9vbC1zaWduYXR1cmU=",
 };
@@ -1075,7 +1075,7 @@ integration("余额解释只用本轮工具数据，私有结果不进入后续 
   assert.equal(compare.events.at(-1).event, "done");
   const [after] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
   assert(after[0].entries.length > before[0].entries.length);
-  assert.doesNotMatch(JSON.stringify(after[0].entries), /1250\.00|2048|当轮私有回答示例/);
+  assert.doesNotMatch(JSON.stringify(after[0].entries), /1250\.00|\b2048\b|当轮私有回答示例/);
   state.answerText = "继续说明帮助页";
   state.modelTools = [];
   assert.equal((await chat(question("再次打开帮助页", conversationId))).events.at(-1).event, "done");
@@ -1303,6 +1303,10 @@ integration("主模型先搜索再按需续读，片段只出现在当轮工具�
   assert.deepEqual(state.reads, [{ tenantCode: tenant, customerId: customer, ref: helpPage.ref, offset: 7, limit: 1200 }]);
   assert.deepEqual(state.clientToolCalls, []);
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel, reasoningModel]);
+  for (const body of state.models.slice(1)) {
+    assert.equal(body.max_tokens, undefined);
+    assert.equal(body.max_completion_tokens, undefined);
+  }
   assert.doesNotMatch(JSON.stringify(state.models.slice(0, 2)), /甲租户内部渠道|蓝鲸入口/);
   assert.doesNotMatch(JSON.stringify(state.models[2]), /蓝鲸入口/);
   const results = state.models.at(-1).messages.filter(({ role }) => role === "tool");

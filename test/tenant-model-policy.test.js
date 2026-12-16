@@ -80,7 +80,7 @@ test("a failed reasoning request does not switch models or send tenant tuning", 
   });
   const reply = await run.stream({ messages: [] }, {}, "reasoning").result();
   assert.equal(reply.stopReason, "error");
-  assert.deepEqual(calls, [{ id: "p/primary", temperature: undefined, maxTokens: 800 }]);
+  assert.deepEqual(calls, [{ id: "p/primary", temperature: undefined, maxTokens: undefined }]);
 });
 
 test("only guard requests require a strict verdict schema and receive the current question without history", async (t) => {
@@ -136,6 +136,7 @@ test("only guard requests require a strict verdict schema and receive the curren
   for (const [call, question] of [[calls[0], input.message], [calls[2], followUp.message]]) {
     assert.deepEqual(call.provider, { allow_fallbacks: false, require_parameters: true });
     assert.deepEqual(call.reasoning, { enabled: false });
+    assert.equal(call.max_completion_tokens ?? call.max_tokens, 64);
     assert.equal(call.response_format.type, "json_schema");
     assert.equal(call.response_format.json_schema.strict, true);
     assert.deepEqual(call.response_format.json_schema.schema, {
@@ -151,6 +152,8 @@ test("only guard requests require a strict verdict schema and receive the curren
   }
   assert.equal(calls[1].response_format, undefined);
   assert.equal(calls[1].provider.require_parameters, undefined);
+  assert.equal(calls[1].max_tokens, undefined);
+  assert.equal(calls[1].max_completion_tokens, undefined);
 });
 
 test("SaaS receives the same tenant proof as CRM and no CRM service secret", async (t) => {
