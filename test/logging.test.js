@@ -147,7 +147,12 @@ test("internal requests propagate the trace and exclude tool query and knowledge
     crmToken: "private-token", saasToken: "private-token" });
   t.mock.method(globalThis, "fetch", async (url, options) => {
     assert.equal(options.headers["X-Trace-Id"], trace);
-    if (url.pathname.endsWith("/access")) return Response.json({ enabled: true, version: "1", systemPrompt: "" });
+    if (url.pathname.endsWith("/access")) {
+      assert.match(options.headers["X-XME-QA-SHA256"], /^[a-f0-9]{64}$/);
+      assert.doesNotMatch(String(url) + JSON.stringify(options), /private-question/);
+      return Response.json({ enabled: true, version: "1", systemPrompt: "" });
+    }
+    assert.equal(options.headers["X-XME-QA-SHA256"], undefined);
     if (url.pathname.endsWith("/runtime")) return Response.json({ enabled: true, version: "1", systemPrompt: "",
       guardRules: "private-policy", guardModel: "owner/guard", reasoningModel: "owner/model",
       limits: { perMinute: 3, perDay: 5 }, credit: { available: "1", periodId: "period" } });
@@ -159,8 +164,8 @@ test("internal requests propagate the trace and exclude tool query and knowledge
   });
   await withTrace(trace, async () => {
     const subject = { customerId: "private-customer" };
-    await api.settings(subject);
-    await api.searchKnowledge(subject, "private-question");
+    await api.settings(subject, undefined, "private-question");
+    await api.searchKnowledge(subject, { query: "private-question", keywords: ["private-keyword"] });
     await api.readKnowledge(subject, { ref: "knowledge:1", offset: 0, limit: 1200 });
     await api.clientTool(subject, "get_trading_details", { type: "history", accountId: "private-account" });
     await assert.rejects(api.clientTool(subject, "get_payment_orders", { orderId: "private-order", type: "private-type" }),
@@ -174,6 +179,7 @@ test("internal requests propagate the trace and exclude tool query and knowledge
   assert.equal(events.find((item) => item.event === "tool.completed").result_count, 0);
   assert.match(events.find((item) => item.event === "knowledge.references").ref_hashes[0], /^[a-f0-9]{16}$/);
   assert.equal(events.find((item) => item.event === "knowledge.read").hits, 1);
+  assert.equal(events.find((item) => item.event === "knowledge.searched").keyword_count, 2);
   assert.doesNotMatch(lines.join(""), /knowledge:1/);
   assert.doesNotMatch(lines.join(""), /private-/);
 });

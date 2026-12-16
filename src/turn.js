@@ -1,6 +1,6 @@
 import { createModelRun, textOf } from "./models.js";
 import { guardPrevious, openPiSession, prepareHistory } from "./pi-session.js";
-import { addPreviousQuery, answerPrompt } from "./prompts.js";
+import { addTurnContext, answerPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log } from "./logging.js";
@@ -12,7 +12,7 @@ async function generate({ turn, history, modelRun, router, config, signal, onDel
     history,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
-    prepareReasoning: (context) => addPreviousQuery(tools.knowledge.prepare(context), tools.previousQuery),
+    prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.previousQuery, tools.knowledge.matchedQa),
   });
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
@@ -24,7 +24,11 @@ async function generate({ turn, history, modelRun, router, config, signal, onDel
   const unsubscribe = session.subscribe((event) => {
     if (event.type === "message_end" && event.message.role === "assistant") {
       message = event.message;
-      if (message.content.some(({ type }) => type === "toolCall")) onToolCall();
+      const calls = message.content.filter(({ type }) => type === "toolCall");
+      if (calls.length) {
+        tools.knowledge.plan(calls);
+        onToolCall();
+      }
     }
     if (!tools.usesPrivateData && event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       onDelta(event.assistantMessageEvent.delta);
@@ -82,7 +86,7 @@ export function createTurnService({ store, upstreams, router }) {
         await verifyStored(subject, previous.result, signal);
         return { replay: previous };
       }
-      const config = await upstreams.settings(subject, signal);
+      const config = await upstreams.settings(subject, signal, input.message);
       log.info({ event: "runtime.loaded", knowledge_enabled: config.tenant.knowledgeEnabled,
         guard_model: config.guardModel, reasoning_model: config.reasoningModel }, "Runtime loaded");
       log.debug({ event: "runtime.versions", platform_version: config.platform.version,
@@ -115,7 +119,7 @@ export function createTurnService({ store, upstreams, router }) {
         const tools = createTurnTools({
           config, signal, question, conversationId: turn.conversationId, previous: history.prior?.data,
           fetchTool: (name, args, sig) => upstreams.clientTool(subject, name, args, sig),
-          searchKnowledge: (query, sig) => upstreams.searchKnowledge(subject, query, sig),
+          searchKnowledge: (args, sig) => upstreams.searchKnowledge(subject, args, sig),
           readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
         });
         const allowed = await modelRun.guard(question, guardPrevious(history, tools.previousQuery));
@@ -124,6 +128,12 @@ export function createTurnService({ store, upstreams, router }) {
           status = "blocked";
           result = { text: "这条请求无法处理，请换个问题。" };
         } else {
+          if (config.tenant.knowledgeEnabled) {
+            const ref = config.tenant.matchedQaRef;
+            if (ref) await tools.knowledge.loadQa(ref, question, signal);
+            log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!tools.knowledge.matchedQa },
+              "Exact QA lookup completed");
+          }
           result = await generate({
             turn, modelRun, router, config, signal, history, tools,
             saveCheckpoint: (entries) => { checkpoint = entries; },

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { RequestError } from "./errors.js";
 import clientTools from "./mcp-tools.js";
 
@@ -7,15 +8,18 @@ const WALLETS = "get_wallets";
 const filters = new Map(clientTools.map(({ name, parameters }) => [name, parameters.properties]));
 
 // 仅供 Agent 使用，独立于对外 MCP 工具清单和客户账户授权。
-const knowledgeTools = [
-  {
-    name: "search_knowledge", label: "搜索知识库",
-    description: "每次用一个简短业务词查文档和问答，最多返回 5 条预览。不要用空格拼多个词。未命中可换同义词，预览够用就直接回答。",
-    parameters: {
-      type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 120, pattern: "\\S" } },
-      required: ["query"], additionalProperties: false,
-    },
+const keyword = { type: "string", minLength: 1, maxLength: 120, pattern: "\\S" };
+const maxSearchTerms = 5;
+const searchTool = {
+  name: "search_knowledge", label: "搜索知识库",
+  description: "一次搜索一个核心业务词 query 和最多 4 个相关词 keywords，例如出金、审核记录、资金流水、未到账。返回按相关度排序的最多 5 个段落，同一文档可有多段。内容足够就直接回答。",
+  parameters: {
+    type: "object", properties: { query: keyword, keywords: { type: "array", items: keyword, maxItems: maxSearchTerms - 1 } },
+    required: ["query"], additionalProperties: false,
   },
+};
+const knowledgeTools = [
+  searchTool,
   {
     name: "read_knowledge", label: "读取知识库",
     description: "用本轮搜索命中的 ref 读取正文。字符偏移 offset 从 0 开始，可减小 offset 回读前文，向后续读用 nextOffset，null 表示已到末尾。每次最多 1200 字符。",
@@ -159,26 +163,83 @@ function modelData(name, parameters, data) {
   return data;
 }
 
+const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+
+// 与 CRM 按标题匹配的规则一致。只发送摘要，用户提问不会作为检索词自动转发。
+export function qaTitleHash(text) {
+  const title = text.trim().replaceAll("？", "?").replace(/\?+$/, "").toLowerCase();
+  if (title && title.length <= 200) return createHash("sha256").update(title).digest("hex");
+}
+
+function searchTerms({ query, keywords = [] }) {
+  const terms = new Set([query.trim(), ...keywords.map(word => word.trim())]);
+  // 仅对模型选出的检索词分词，不将客户原始问题传给 CRM 检索。
+  if (terms.size === 1 && query.length >= 4) {
+    for (const { segment } of segmenter.segment(query)) {
+      if (/^\p{Script=Han}{2,}$/u.test(segment)) terms.add(segment);
+      if (terms.size === maxSearchTerms) break;
+    }
+  }
+  return [...terms];
+}
+
 function createKnowledgeContext(searchKnowledge, readKnowledge) {
+  let matchedQa;
   const candidates = new Set();
   const reads = new Set();
   const results = [];
+  const batches = new Map();
   const content = (data) => [{ type: "text", text: JSON.stringify(data) }];
   const error = (code, message) => ({ content: content({ error: code, message }), details: {} });
 
   return {
-    get used() { return results.length > 0; },
+    get used() { return !!matchedQa || results.length > 0; },
     get refs() { return [...reads]; },
-    async execute(name, { query, ref, offset = 0, limit = 1200 }, signal) {
-      const search = name === "search_knowledge";
+    get matchedQa() { return matchedQa; },
+    async loadQa(ref, question, signal) {
+      const page = await readKnowledge({ ref, offset: 0, limit: 1200 }, signal);
+      // 获取引用与读取之间，运营可能已经修改标题或停用条目。
+      if (page.error || qaTitleHash(page.title) !== qaTitleHash(question)) return;
+      matchedQa = page;
+      candidates.add(ref);
+      reads.add(ref);
+    },
+    plan(calls) {
+      batches.clear();
+      if (calls.length < 2 || calls.some(call => call.name !== searchTool.name)) return;
+      // Pi 顺序执行工具，保留每个调用 ID，仅在首个结果里传入合并后的正文。
+      const terms = new Set();
+      for (const call of calls) {
+        let args;
+        try {
+          args = validateToolArguments(searchTool, call);
+        } catch {
+          return; // 交回 Pi 逐个校验并返回具体的参数错误。
+        }
+        for (const term of [args.query, ...(args.keywords ?? [])]) terms.add(term.trim());
+        if (terms.size > maxSearchTerms) return;
+      }
+      calls.forEach(({ id }, i) => batches.set(id, i ? [] : [...terms]));
+    },
+    async execute(name, parameters, signal, callId) {
+      const { ref, offset = 0, limit = 1200 } = parameters;
+      const search = name === searchTool.name;
       if (!search && !candidates.has(ref)) {
         return error("invalid_ref", "请先使用 search_knowledge 搜索，并使用本轮返回的 ref。");
       }
-      const result = search ? await searchKnowledge(query.trim(), signal) : await readKnowledge({ ref, offset, limit }, signal);
+      let result;
+      if (search) {
+        const [query, ...keywords] = batches.get(callId) ?? searchTerms(parameters);
+        if (!query) return { content: content({ merged: "见本批首次检索结果" }), details: {} };
+        result = await searchKnowledge({ query, keywords: keywords.length ? keywords : undefined }, signal);
+      } else {
+        result = await readKnowledge({ ref, offset, limit }, signal);
+      }
       if (result.error === "invalid_request") return error(result.error, "请修正关键词或读取范围后重试。");
       if (result.error === "knowledge_not_found") {
         candidates.delete(ref);
         reads.delete(ref);
+        if (matchedQa?.ref === ref) matchedQa = undefined;
         // 条目失效或读取越界时撤回已取片段，要求重新搜索。
         for (const [i, prior] of results.entries()) {
           if (Array.isArray(prior)) results[i] = prior.filter((hit) => hit.ref !== ref);
@@ -219,11 +280,11 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
   if (config.tenant.knowledgeEnabled) available.push(...knowledgeTools);
   const definitions = available.map((tool) => ({
     ...tool,
-    async execute(_callId, args, toolSignal) {
+    async execute(callId, args, toolSignal) {
       const parameters = Object.fromEntries(Object.entries(args).filter(([, value]) => value != null));
       try {
         const scopedSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
-        if (!isClientTool(tool.name)) return await knowledge.execute(tool.name, parameters, scopedSignal);
+        if (!isClientTool(tool.name)) return await knowledge.execute(tool.name, parameters, scopedSignal, callId);
         usedPrivateData = true;
         const data = await fetchTool(tool.name, parameters, scopedSignal);
         if (tool.name === TRADING && parameters.accountRef && data?.accountRef !== parameters.accountRef) {

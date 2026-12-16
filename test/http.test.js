@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -137,6 +137,7 @@ async function fixture(t) {
       }
       if (url.pathname === "/internal/xme/access") {
         assert.equal(request.headers.authorization, `Bearer ${state.crmToken}`);
+        state.qaHash = request.headers["x-xme-qa-sha256"];
         return json(response, state.tenantSettings[request.headers["x-tenant-code"]] ?? crmSettings);
       }
       if (url.pathname === "/internal/xme/knowledge/search" || url.pathname === "/internal/xme/knowledge/read") {
@@ -218,6 +219,10 @@ async function fixture(t) {
           const id = `call-${round}`;
           const toolCalls = [{ id, type: "function", index: 0,
             function: { name: selected.name, arguments: JSON.stringify(selected.parameters) } }];
+          for (const extra of selected.also ?? []) {
+            toolCalls.push({ id: `call-${round + toolCalls.length}`, type: "function", index: toolCalls.length,
+              function: { name: extra.name, arguments: JSON.stringify(extra.parameters) } });
+          }
           if (state.failWallet) {
             toolCalls.push({ id: "call-1", type: "function", index: 1,
               function: { name: "get_wallets", arguments: "{}" } });
@@ -1453,6 +1458,85 @@ integration("重启后按请求 ID 恢复知识追问，排除私有查询和被
   assert.deepEqual(entries.filter(e => e.customType === "xme.knowledge-turn").map(e => e.details.requestId), [requestId]);
   assert.equal(entries.at(-1).data.tool, "get_wallets");
   assert.doesNotMatch(JSON.stringify(entries), /查询我的余额|1250\.00|电汇入金/);
+});
+
+integration("精确命中 QA 时每次提问都先读正文，主模型无需主动搜索且正文不进入守卫或会话快照", async ({ chat, state, pool }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true, matchedQaRef: helpPage.ref };
+  state.page = { ...helpPage, title: "什么是交易", excerpt: "本租户的交易术语定义" };
+  const first = await chat(question("什么是交易？"));
+  assert.equal(first.events.at(-1).event, "done");
+  assert.equal(state.qaHash, createHash("sha256").update("什么是交易").digest("hex"));
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
+  assert.deepEqual(state.reads, [{ tenantCode: tenant, customerId: customer, ref: helpPage.ref, offset: 0, limit: 1200 }]);
+  assert.equal(state.searches.length, 0);
+  assert.doesNotMatch(JSON.stringify(state.models[0]), /本租户的交易术语定义|knowledge:1/);
+  assert.match(JSON.stringify(state.models[1].messages.at(-1)), /本租户的交易术语定义/);
+  const [[snapshot]] = await pool.query("SELECT entries FROM xme_agent_pi_session");
+  assert.doesNotMatch(JSON.stringify(snapshot), /本租户的交易术语定义|knowledge:1/);
+  const [[row]] = await pool.query("SELECT response_payload FROM xme_agent_turn");
+  assert.deepEqual(row.response_payload.knowledgeRefs, [helpPage.ref]);
+  state.page.excerpt = "更新后的定义";
+  await chat(question("什么是交易", first.events.at(-1).data.conversationId));
+  assert.equal(state.reads.length, 2);
+  assert.match(JSON.stringify(state.models.at(-1).messages.at(-1)), /更新后的定义/);
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /本租户的交易术语定义/);
+});
+
+integration("一次检索多个业务词，长文命中的两段直接用于回答，下一轮重新取最新资料", async ({ chat, state, pool }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [
+    { ...helpPage, excerpt: "步骤一：查询出金审核记录。", nextOffset: 1200 },
+    { ...helpPage, offset: 1680, excerpt: "未到账需准备转账凭证。" },
+  ];
+  state.modelTools = [{ name: "search_knowledge",
+    parameters: { query: "出金审核", keywords: [" 审核记录 ", "未到账", "出金审核", "未到账"] } }];
+  const reply = await chat(question("怎么查看出金进度，未到账怎么办？"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer,
+    query: "出金审核", keywords: ["审核记录", "未到账"], limit: 5 }]);
+  assert.deepEqual(JSON.parse(state.models.at(-1).messages.at(-1).content), state.knowledge[tenant]);
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel]);
+  assert.equal(state.reads.length, 0);
+  const [[snapshot]] = await pool.query("SELECT entries FROM xme_agent_pi_session");
+  assert.doesNotMatch(JSON.stringify(snapshot), /步骤一|转账凭证|knowledge:1/);
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "新指引" }];
+  await chat(question("再帮我核实一下", reply.events.at(-1).data.conversationId));
+  assert.equal(state.searches.length, 2);
+  assert.match(state.models.at(-1).messages.at(-1).content, /新指引/);
+});
+
+integration("同一条模型消息提出三次搜索时只请求一次 CRM 且保留每个工具回执", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "凭证材料" }];
+  const search = (query) => ({ name: "search_knowledge", parameters: { query } });
+  state.modelTools = [{ ...search("出金"), also: [search("未到账"), search("流水")] }];
+  const reply = await chat(question("如何查看出金流水？"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer,
+    query: "出金", keywords: ["未到账", "流水"], limit: 5 }]);
+  const results = state.models.at(-1).messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => m.tool_call_id), ["call-0", "call-1", "call-2"]);
+  assert.equal(results.filter(m => m.content.includes("凭证材料")).length, 1);
+});
+
+integration("同批搜索超过五个词时分开执行，混合查询不会吞掉其他工具", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  const search = { name: "search_knowledge", parameters: { query: "入金", keywords: ["审核", "电汇", "资料", "通知"] } };
+  state.modelTools = [{ ...search, also: [searchHelp] }];
+  assert.equal((await chat(question("请介绍入金流程"))).events.at(-1).event, "done");
+  assert.deepEqual(state.searches.map(({ query }) => query), ["入金", "帮助页"]);
+  state.modelTools = [{ ...searchHelp, also: [listWallets] }];
+  assert.equal((await chat(question("请查钱包和帮助信息"))).events.at(-1).event, "done");
+  assert.equal(state.searches.length, 3);
+  assert.ok(state.clientToolCalls.some(call => call.tool === "get_wallets"));
+});
+
+integration("模型只给自然语言检索词时补充分词，不将用户原始消息发送给知识库", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.modelTools = [{ name: "search_knowledge", parameters: { query: "电汇入金" } }];
+  await chat(question("订单 123456 的电汇入金一般需要多久？"));
+  assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer,
+    query: "电汇入金", keywords: ["电汇", "入金"], limit: 5 }]);
 });
 
 integration("预览足够就直接回答，下一轮不能复用上一次的文档引用", async ({ chat, state }) => {

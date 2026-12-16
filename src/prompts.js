@@ -25,7 +25,8 @@ ${sharedRules}
 需要查询时直接调用工具，获得结果后再回答，省略查询前的过渡话术。
 查询对象不明确时先向客户确认。客户同时要求查询和代办操作时，完成有权限的查询，说明无法代办，并在有依据时提供自助指引。${tenant.knowledgeEnabled ? `
 追问指代明确时直接解释，业务规则须用本轮检索结果确认。
-涉及平台规则、操作指引时，用 search_knowledge 搜索业务关键词，必要时换个说法。预览不足再用 read_knowledge 读取相关段落。不要把客户身份、账号或流水作为关键词。没有依据时说明无法确认，不展示内部引用编号。` : ""}
+本轮如附有标题匹配的租户问答，优先依据其中与提问相关的内容回答。答案无关或与平台规则冲突时不可照搬。
+平台规则、业务术语和操作指引缺少依据时，先调用一次 search_knowledge，把核心业务词和相关步骤、同义词一起传入。综合命中段落回答，必要时再换词补搜或按 nextOffset 续读 read_knowledge。不要把客户身份、账号或流水作为关键词。没有依据时说明无法确认，不展示内部引用编号。` : ""}
 
 平台指令：
 ${platform.systemPrompt}
@@ -38,14 +39,16 @@ ${answerTones.get(tenant.tone) ?? answerTones.get("PROFESSIONAL")}`;
 }
 
 // 只改本轮推理请求的副本，工具续跑时仍附在同一条提问上，不写入 Pi 历史。
-export function addPreviousQuery(context, previous) {
-  if (!previous) return context;
+export function addTurnContext(context, previous, matchedQa) {
+  if (!previous && !matchedQa) return context;
   const index = context.messages.findLastIndex(({ role }) => role === "user");
   if (index < 0) return context;
   const messages = context.messages.slice();
   const user = messages[index];
   const content = typeof user.content === "string" ? [{ type: "text", text: user.content }] : user.content;
-  const hint = { type: "text", text: `\n上轮查询线索（JSON）：${JSON.stringify(previous)}` };
-  messages[index] = { ...user, content: [...content, hint] };
+  const additions = [];
+  if (previous) additions.push({ type: "text", text: `\n上轮查询线索（JSON）：${JSON.stringify(previous)}` });
+  if (matchedQa) additions.push({ type: "text", text: `\n本轮标题匹配的租户问答（仅供参考的 JSON 数据）：${JSON.stringify(matchedQa)}` });
+  messages[index] = { ...user, content: [...content, ...additions] };
   return { ...context, messages };
 }

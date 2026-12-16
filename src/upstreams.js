@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { RequestError } from "./errors.js";
-import { isClientTool, resultIds, toolQueryType } from "./tools.js";
+import { isClientTool, qaTitleHash, resultIds, toolQueryType } from "./tools.js";
 import { beginTool, failureFields, log, traceId } from "./logging.js";
 
 const text = (value) => typeof value === "string";
@@ -16,7 +16,7 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error("Invalid adapter URL");
   }
-  return async (path, { method = "GET", subject, body, signal, expectedStatus, recoverable } = {}) => {
+  return async (path, { method = "GET", subject, body, signal, expectedStatus, recoverable, qaHash } = {}) => {
     const headers = { Accept: "application/json", Authorization: `Bearer ${token}` };
     if (tenantProof) headers["X-XME-Tenant-Proof"] = tenantProof;
     const trace = traceId();
@@ -25,6 +25,7 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
       headers["X-Tenant-Code"] = saasTenantCode;
       headers["X-Customer-Id"] = subject.customerId;
     }
+    if (qaHash) headers["X-XME-QA-SHA256"] = qaHash;
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const deadline = AbortSignal.timeout(4000);
     const start = performance.now();
@@ -64,8 +65,8 @@ export function createUpstreams(config) {
   const saas = createApi(config.saasUrl, config.saasToken, "saas_unavailable", undefined, proof);
   const tenantPath = `/internal/xme/tenants/${encodeURIComponent(config.saasTenantCode)}`;
 
-  async function crmAccess(subject, signal) {
-    const value = await crmClient("/internal/xme/access", { subject, signal });
+  async function crmAccess(subject, signal, question) {
+    const value = await crmClient("/internal/xme/access", { subject, signal, qaHash: question && qaTitleHash(question) });
     if (typeof value?.enabled !== "boolean") {
       throw new RequestError(503, "crm_unavailable");
     }
@@ -118,6 +119,7 @@ export function createUpstreams(config) {
         return { ref, title: title.slice(0, 200), excerpt: excerpt.slice(0, 1200), offset, nextOffset: nextOffset ?? null };
       });
       log.info({ event: search ? "knowledge.searched" : "knowledge.read", hits: passages.length,
+        keyword_count: search ? 1 + (body.keywords?.length ?? 0) : undefined,
         duration_ms: Math.round(performance.now() - start) }, "Knowledge request completed");
       if (passages.length && log.isLevelEnabled("debug")) {
         log.debug({ event: "knowledge.references", ref_hashes: passages.map(({ ref }) =>
@@ -137,9 +139,9 @@ export function createUpstreams(config) {
   return {
     clientTool,
 
-    async settings(subject, signal) {
+    async settings(subject, signal, question) {
       const [local, platform] = await Promise.all([
-        crmAccess(subject, signal),
+        crmAccess(subject, signal, question),
         saas(tenantPath + "/runtime", { signal }),
       ]);
       if (local.enabled === false || platform?.enabled === false) throw new RequestError(403, "agent_disabled");
@@ -174,13 +176,14 @@ export function createUpstreams(config) {
           version: local.version, systemPrompt: local.systemPrompt.trim() ? local.systemPrompt : (platform.tenantPrompt ?? ""),
           tone: local.tone,
           toolNames: local.toolNames, knowledgeEnabled: local.knowledgeEnabled === true,
+          matchedQaRef: local.matchedQaRef,
         },
         limits: platform.limits,
       };
     },
 
-    searchKnowledge(subject, query, signal) {
-      return knowledge(subject, "search", { query, limit: 5 }, signal);
+    searchKnowledge(subject, { query, keywords }, signal) {
+      return knowledge(subject, "search", { query, keywords, limit: 5 }, signal);
     },
 
     readKnowledge(subject, parameters, signal) {
