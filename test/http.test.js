@@ -16,7 +16,7 @@ import { createUpstreams } from "../src/upstreams.js";
 const databaseUrl = process.env.XME_TEST_DATABASE_URL;
 assert.ok(databaseUrl, "Set XME_TEST_DATABASE_URL to a dedicated xme_agent_test database");
 const guardModel = "deepseek/deepseek-v4.1-flash-1214";
-const reasoningModel = "google/gemini-3.8-flash";
+const reasoningModel = "google/gemini-4-hydrogen";
 const toolSignature = {
   type: "reasoning.encrypted", id: "call-0", index: 0, data: "dG9vbC1zaWduYXR1cmU=",
 };
