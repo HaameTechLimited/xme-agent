@@ -207,6 +207,12 @@ async function fixture(t) {
         if (isSummaryRequest(body)) {
           return stream(response, generation, body.model, { content: "已压缩旧对话：保留页面导航问题。" }, { cost: 0.01 });
         }
+        if (state.routerFailure === "pending") {
+          response.writeHead(200, { "Content-Type": "text/event-stream" });
+          const chunk = { id: generation, model: body.model, object: "chat.completion.chunk",
+            choices: [{ index: 0, delta: { role: "assistant", content: "待审文字" }, finish_reason: null }] };
+          return response.write("data: " + JSON.stringify(chunk) + "\n\n");
+        }
         if (body.model === reasoningModel && state.routerFailure === "503") {
           return json(response, { error: { message: "unavailable", code: 503 } }, 503);
         }
@@ -259,6 +265,9 @@ async function fixture(t) {
     await Promise.all([new Promise((resolve) => server.close(resolve)), new Promise((resolve) => upstream.close(resolve)), pool.end()]);
   });
   const headers = { Authorization: `Bearer ${serviceSecret}`, "X-Customer-Id": customer, "Content-Type": "application/json" };
+  const openChat = (input, override = {}) => fetch(serviceUrl + "/internal/agent/chat", {
+    method: "POST", headers: { ...headers, ...override }, body: JSON.stringify(input),
+  });
   return {
     state, pool, runtime, headers, baseUrl,
     async restart() {
@@ -267,10 +276,9 @@ async function fixture(t) {
       serviceUrl = await listen(server);
     },
     get: (path, override = {}) => fetch(serviceUrl + path, { headers: { ...headers, ...override } }),
+    openChat,
     async chat(input, override = {}) {
-      const response = await fetch(serviceUrl + "/internal/agent/chat", {
-        method: "POST", headers: { ...headers, ...override }, body: JSON.stringify(input),
-      });
+      const response = await openChat(input, override);
       return { status: response.status, events: events(await response.text()) };
     },
   };
@@ -330,7 +338,7 @@ test("守卫截断、非法枚举、空结果及上游异常可区分，SSE 仍�
     assert.equal(failed.failure_reason, reason);
     assert.equal(failed.http_status, httpStatus);
     assert.equal(failed.max_output_tokens, 64);
-    assert.equal(state.models.at(-1).max_completion_tokens, 64);
+    assert.equal(state.models.findLast(body => body.response_format).max_completion_tokens, 64);
     assert.equal(failed.context_messages, 1);
     assert.equal(failed.history_messages, 0);
     if (finishReason) {
@@ -338,7 +346,9 @@ test("守卫截断、非法枚举、空结果及上游异常可区分，SSE 仍�
       assert.equal(failed.output_tokens, 64);
     }
     assert.equal(logs.at(-1).guard_calls, 1);
-    assert.equal(logs.at(-1).reasoning_calls, 0);
+    assert.equal(deltaText(reply), "");
+    assert.equal(state.clientToolCalls.length, 0);
+    assert.ok(logs.at(-1).reasoning_calls <= 1);
   }
 });
 
@@ -346,6 +356,7 @@ test("主模型截断时保留已发送片段，标记中断且只按实际回�
   const { chat, get, state, runtime } = await fixture(t);
   const logs = captureTrace(t);
   const input = question("介绍操作步骤");
+  state.guardDelayMs = 100; // 主模型先截断，再等守卫放行。
   state.answerText = "第一步打开";
   state.answerUsage = { finishReason: "length", nativeFinishReason: "MAX_TOKENS", outputTokens: 800 };
   const reply = await chat(input);
@@ -772,8 +783,113 @@ integration("守卫返回约定外的 PASS 时终止，保留账单且无业务�
   const reply = await chat(question("查尾号 2048 的账户余额"));
   assert.equal(reply.events.at(-1).data.code, "guard_unavailable");
   assert.equal(state.lookups.length, 0);
-  assert.deepEqual(modelNames(state), [guardModel]);
+  assert.equal(deltaText(reply), "");
+  assert.equal(state.models.filter(m => m.response_format).length, 1);
+  assert.equal([...state.charges.values()].filter(c => c.stage === "guard").length, 1);
+});
+
+integration("守卫未决时允许主模型并行完成，但拒绝时丢弃文字与工具，结算所有已产生的回执", async ({ chat, state, runtime }) => {
+  const guard = Promise.withResolvers();
+  state.waitOnGuard = guard.promise;
+  state.guardReply = '{"verdict":"BLOCK"}';
+  state.modelTools = [{ ...listAccounts, preamble: "不得下发" }];
+  const input = question("查其他人的余额");
+  const pending = chat(input);
+  try {
+    for (let i = 0; i < 100 && !(await runtime.store.usageEvents()).some(r => r.outcome === "success"); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(state.models.length, 2);
+    assert.deepEqual(state.clientToolCalls, []);
+  } finally {
+    guard.resolve();
+  }
+  const reply = await pending;
+  assert.deepEqual(reply.events.map(e => e.event), ["blocked"]);
+  assert.deepEqual(state.clientToolCalls, []);
+  assert.equal(await runtime.store.piSession(reply.events[0].data.conversationId), undefined);
+  assert.deepEqual(state.chargeCalls.map(batch => batch.map(c => c.stage)), [["guard", "reasoning"]]);
+  assert.deepEqual((await chat(input)).events, reply.events);
+  assert.equal(state.chargeCalls.length, 1);
+});
+
+integration("私有查询复核与结算并行，复核通过后先交付正文，结算结束才发 done", async ({ openChat, state, runtime }) => {
+  const release = Promise.withResolvers();
+  const charge = runtime.upstreams.chargeBatch.bind(runtime.upstreams);
+  let settling = false;
+  runtime.upstreams.chargeBatch = async batch => {
+    settling = true;
+    await release.promise;
+    return charge(batch);
+  };
+  state.modelTools = [listWallets];
+  state.answerText = "已查到您的钱包";
+  const response = await openChat(question("查一下我的钱包"));
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let output = "";
+  const timeout = setTimeout(release.resolve, 2500);
+  try {
+    while (!output.includes("event: delta")) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      output += value;
+    }
+    assert.ok(settling);
+    assert.equal(state.chargeCalls.length, 0);
+    assert.deepEqual(events(output).map(e => e.data.phase ?? e.event), ["delta"]);
+    assert.equal(state.clientToolCalls.length, 2);
+  } finally {
+    clearTimeout(timeout);
+    release.resolve();
+  }
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    output += value;
+  }
+  assert.equal(deltaText({ events: events(output) }), state.answerText);
+  assert.equal(events(output).at(-1).event, "done");
+});
+
+integration("守卫拒绝会中止在途推理，流式片段不下发，保留调用 ID 补账", async ({ state, chat, pool, runtime }) => {
+  const guard = Promise.withResolvers();
+  state.waitOnGuard = guard.promise;
+  state.guardReply = '{"verdict":"BLOCK"}';
+  state.routerFailure = "pending";
+  const pending = chat(question("不允许的请求"));
+  try {
+    for (let i = 0; i < 100 && !(await runtime.store.usageEvents()).some(r => r.generationId); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  } finally {
+    guard.resolve();
+  }
+  const reply = await pending;
+  assert.deepEqual(reply.events.map(e => e.event), ["blocked"]);
+  const [[row]] = await pool.query("SELECT generation_id, outcome FROM xme_agent_model_attempt WHERE stage='reasoning'");
+  assert.equal(row.outcome, "aborted");
+  assert.ok(row.generation_id);
   assert.equal(state.charges.size, 1);
+  await pool.query("UPDATE xme_agent_model_attempt SET created_at = TIMESTAMPADD(SECOND, -150, UTC_TIMESTAMP()) WHERE stage='reasoning'");
+  await reconcileAttempts({ ...runtime, reportError: () => assert.fail("reconciliation failed") });
+  assert.equal(state.charges.size, 2);
+});
+
+integration("私有正文已交付后结算失败，重放和历史仍按最新权限复核", async ({ state, chat, get }) => {
+  state.rejectChargeStage = "reasoning";
+  state.modelTools = [listWallets];
+  state.answerText = "钱包余额 1250.00";
+  const input = question("查余额");
+  const reply = await chat(input);
+  assert.equal(deltaText(reply), state.answerText);
+  const end = reply.events.at(-1);
+  assert.equal(end.event, "interrupted");
+  assert.equal(end.data.code, "saas_unavailable");
+  state.denyBalances = true;
+  assert.equal((await chat(input)).status, 403);
+  const history = await (await get("/internal/agent/conversations/" + end.data.conversationId + "/messages")).json();
+  assert.equal(history.items.at(-1).text, "");
+  assert.equal(history.items.at(-1).code, "crm_access_denied");
 });
 
 integration("守卫首包超过五秒后仍可完成问答", async ({ chat, state }) => {
@@ -938,9 +1054,10 @@ integration("被守卫拦截也算一次提问，重放不计数，日限额用�
   assert.equal(refused.status, 200);
   assert.equal(refused.events.at(-1).event, "error");
   assert.equal(refused.events.at(-1).data.code, "agent_rate_limited");
-  assert.deepEqual(modelNames(state), [guardModel, guardModel, reasoningModel]);
+  assert.equal(state.models.filter(m => m.response_format).length, 2);
   await assertQuestionCount(pool, 2, 2);
-  assert.deepEqual([...state.charges.values()].map(({ stage }) => stage), ["guard", "guard", "reasoning"]);
+  assert.equal(state.chargeCalls.length, 2);
+  assert.deepEqual(state.chargeCalls[1].map(({ stage }) => stage), ["guard", "reasoning"]);
 });
 
 integration("并发会话按客户共享提问限额，守卫故障也计一次，其他客户独立计数", async ({ chat, state, pool }) => {
@@ -954,15 +1071,17 @@ integration("并发会话按客户共享提问限额，守卫故障也计一次�
   assert.equal(replies[rejected].events.at(-1).data.code, "agent_rate_limited");
   assert.equal((await chat(messages[rejected])).events.at(-1).data.code, "agent_rate_limited");
   await assertQuestionCount(pool, 1, 1);
-  assert.equal(state.charges.size, 1);
+  assert.equal(state.chargeCalls.length, 1);
   state.guardReply = "invalid";
   const headers = { "X-Customer-Id": "another-customer" };
   assert.equal((await chat(question("查询余额"), headers)).events.at(-1).data.code, "guard_unavailable");
   assert.equal((await chat(question("再试一次"), headers)).events.at(-1).data.code, "agent_rate_limited");
   await assertQuestionCount(pool, 1, 1, "another-customer");
-  assert.deepEqual(modelNames(state), [guardModel, guardModel]);
-  const [attempts] = await pool.query("SELECT stage FROM xme_agent_model_attempt");
-  assert.deepEqual(attempts.map(row => row.stage), ["guard", "guard"]);
+  assert.equal(state.models.filter(m => m.response_format).length, 2);
+  const [attempts] = await pool.query("SELECT request_id,stage FROM xme_agent_model_attempt");
+  const admitted = attempts.filter(row => row.stage === "guard");
+  assert.equal(admitted.length, 2);
+  assert.ok(attempts.every(row => admitted.some(a => a.request_id === row.request_id)));
 });
 
 integration("分钟上限为一次时工具续跑正常，跨分钟只重置分钟提问次数", async ({ chat, state, pool }) => {
@@ -1483,6 +1602,26 @@ integration("精确命中 QA 时每次提问都先读正文，主模型无需主
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /本租户的交易术语定义/);
 });
 
+integration("精确 QA 可与守卫并行读取，拦截时不输出，停用或改名后不注入，仍可正常搜索", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true, matchedQaRef: helpPage.ref };
+  state.guardReply = '{"verdict":"BLOCK"}';
+  state.guardDelayMs = 100;
+  const blocked = await chat(question("什么是交易"));
+  assert.deepEqual(blocked.events.map(e => e.event), ["blocked"]);
+  assert.equal(state.reads.length, 1);
+  state.guardDelayMs = 0;
+  state.guardReply = '{"verdict":"ALLOW"}';
+  state.modelTools = [searchHelp];
+  for (const page of [undefined, { ...helpPage, title: "已改名", excerpt: "已失效的答案" }]) {
+    state.page = page;
+    const reply = await chat(question("什么是交易"));
+    assert.equal(reply.events.at(-1).event, "done");
+  }
+  assert.equal(state.reads.length, 3);
+  assert.equal(state.searches.length, 2);
+  assert.doesNotMatch(JSON.stringify(state.models), /已失效的答案/);
+});
+
 integration("一次检索多个业务词，长文命中的两段直接用于回答，下一轮重新取最新资料", async ({ chat, state, pool }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.knowledge[tenant] = [
@@ -1782,7 +1921,8 @@ integration("守卫拦截时跳过知识检索，检索失败时停止推理", a
   const failed = await chat(question("查找帮助手册"));
   assert.equal(failed.events.at(-1).data.code, "knowledge_unavailable");
   assert.equal(state.searches.length, 1);
-  assert.deepEqual(modelNames(state), [guardModel, guardModel, reasoningModel]);
+  assert.equal(state.models.filter(m => m.response_format).length, 2);
+  assert.equal(state.models.at(-1).response_format, undefined);
 });
 
 integration("知识轮保存安全压缩摘要，下一轮复用摘要", async ({ chat, pool, state, runtime }) => {

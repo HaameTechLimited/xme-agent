@@ -98,74 +98,103 @@ export function createTurnService({ store, upstreams, router }) {
         await verifyStored(subject, turn.result, signal);
         return { replay: turn };
       }
-      return { turn, config };
+      return { turn, config, isNew: !input.conversationId };
     },
 
-    async run(subject, { turn, config }, signal, onDelta, modelDeadline) {
+    async run(subject, { turn, config, isNew }, signal, onDelta, modelDeadline) {
       let emitted = "";
       let preambleLength = 0;
       let status = "completed";
       let result;
       let checkpoint;
       let failure;
+      const stop = new AbortController();
+      const workSignal = AbortSignal.any([signal, stop.signal]);
       const modelRun = createModelRun({
-        turn, subject, periodId: config.periodId, settings: config, signal, modelDeadline, store, upstreams, router,
+        turn, subject, periodId: config.periodId, settings: config, signal: workSignal, modelDeadline, store, upstreams, router,
       });
       try {
         const question = turn.question;
-        const entries = await store.piSession(turn.conversationId);
+        const entries = isNew ? [] : await store.piSession(turn.conversationId);
         const history = await prepareHistory(entries, config.tenant.knowledgeEnabled
           ? (ids) => store.knowledgeTurns(subject, turn.conversationId, ids) : undefined);
         const tools = createTurnTools({
-          config, signal, question, conversationId: turn.conversationId, previous: history.prior?.data,
+          config, signal: workSignal, question, conversationId: turn.conversationId, previous: history.prior?.data,
           fetchTool: (name, args, sig) => upstreams.clientTool(subject, name, args, sig),
           searchKnowledge: (args, sig) => upstreams.searchKnowledge(subject, args, sig),
           readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
         });
-        const allowed = await modelRun.guard(question, guardPrevious(history, tools.previousQuery));
-        signal.throwIfAborted();
-        if (!allowed) {
-          status = "blocked";
-          result = { text: "这条请求无法处理，请换个问题。" };
-        } else {
+        const { decision } = await modelRun.startGuard(question, guardPrevious(history, tools.previousQuery));
+        const produce = async () => {
           if (config.tenant.knowledgeEnabled) {
             const ref = config.tenant.matchedQaRef;
-            if (ref) await tools.knowledge.loadQa(ref, question, signal);
+            if (ref) await tools.knowledge.loadQa(ref, question, workSignal);
             log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!tools.knowledge.matchedQa },
               "Exact QA lookup completed");
           }
-          if (tools.shouldPrefetch) await tools.prefetchSelection();
-          result = await generate({
-            turn, modelRun, router, config, signal, history, tools,
-            saveCheckpoint: (entries) => { checkpoint = entries; },
+          if (tools.shouldPrefetch) {
+            await tools.prefetchSelection();
+            // 预取只在服务内进行，私有引用须等放行后才能发给模型。
+            if (!await decision) return;
+          }
+          workSignal.throwIfAborted();
+          return generate({
+            turn, modelRun, router, config, signal: workSignal, history, tools,
+            saveCheckpoint: entries => { checkpoint = entries; },
             onToolCall() { preambleLength = emitted.length; },
             onDelta(delta) {
-              if (signal.aborted) return;
+              if (workSignal.aborted) return;
               emitted += delta;
               onDelta(delta);
             },
           });
-          signal.throwIfAborted();
-          await verifyStored(subject, result, signal);
-          // 历史保留已推送的原文，私有查询在复核通过后补发尚未发送的最终答复。
-          result.text = emitted.length > preambleLength ? emitted : emitted + result.text;
+        };
+        // 拒绝或守卫故障时取消在途请求，等回执写完再结算。
+        const [guard, answer] = await Promise.allSettled([
+          decision.then(allowed => {
+            if (!allowed) stop.abort();
+            return allowed;
+          }, error => { stop.abort(); throw error; }),
+          produce(),
+        ]);
+        signal.throwIfAborted();
+        if (guard.status === "rejected") throw guard.reason;
+        if (!guard.value) {
+          status = "blocked";
+          result = { text: "这条请求无法处理，请换个问题。" };
+        } else {
+          if (answer.status === "rejected") throw answer.reason;
+          result = answer.value;
         }
       } catch (error) {
         failure = error;
       }
-      // 守卫拦截、工具失败和用户断开时，已经产生的费用仍需结算。
-      try {
-        await modelRun.settle();
-      } catch (error) {
-        log.error({ event: "accounting.failed", ...failureFields(error) }, "Turn settlement failed");
-        failure ??= error;
+      if (stop.signal.aborted) checkpoint = undefined;
+
+      // 复核与结算相互独立。私有答复通过复核即可交付，终态仍等待结算及持久化。
+      const deliver = async () => {
+        if (failure || status !== "completed") return;
+        await verifyStored(subject, result, signal);
+        signal.throwIfAborted();
+        if (emitted.length === preambleLength) {
+          emitted += result.text;
+          onDelta(result.text);
+        }
+        result.text = emitted;
+      };
+      const [delivery, settlement] = await Promise.allSettled([deliver(), modelRun.settle()]);
+      if (delivery.status === "rejected") failure = delivery.reason;
+      if (settlement.status === "rejected") {
+        log.error({ event: "accounting.failed", ...failureFields(settlement.reason) }, "Turn settlement failed");
+        failure ??= settlement.reason;
       }
       if (failure) {
         if (!(failure instanceof RequestError) && !signal.aborted) {
           log.error({ event: "turn.failed", ...failureFields(failure) }, "Unexpected turn failure");
         }
         status = emitted.length > preambleLength || signal.aborted ? "interrupted" : "failed";
-        result = { text: emitted, code: signal.aborted ? "request_interrupted" : errorCode(failure) };
+        const references = emitted.length > preambleLength ? result?.references : undefined;
+        result = { text: emitted, references, code: signal.aborted ? "request_interrupted" : errorCode(failure) };
       }
       const { sessionEntries = checkpoint, ...reply } = result;
       const configVersions = { platform: config.platform.version, tenant: config.tenant.version };

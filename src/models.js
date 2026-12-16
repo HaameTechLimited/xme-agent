@@ -167,12 +167,13 @@ function modelTimeout(stage, deadline) {
 
 export function createModelRun({ turn, subject, periodId, settings, signal, modelDeadline = Infinity, store, upstreams, router }) {
   const charges = [];
+  let approval = Promise.resolve(true);
   let accountingFailure;
   let requestFailure;
   const guardModel = router.model(settings.guardModel);
   const reasoningModel = router.model(settings.reasoningModel);
 
-  async function attempt(model, context, stage, onEvent, callSignal, { maxTokens, historyMessages }) {
+  async function reserve(model, stage, callSignal) {
     callSignal.throwIfAborted();
     if (accountingFailure) throw accountingFailure;
     const guard = stage === "guard";
@@ -190,6 +191,13 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
       log[level]({ event: "model.rejected", stage, model: model.id, ...failureFields(error) }, "Model call not started");
       throw error;
     }
+    return info;
+  }
+
+  async function attempt(model, context, stage, onEvent, callSignal, { maxTokens, historyMessages, reserved }) {
+    const info = reserved ?? await reserve(model, stage, callSignal);
+    const guard = stage === "guard";
+    const failureCode = guard ? "guard_unavailable" : "model_unavailable";
     // 守卫将历史与本轮合并为一个 JSON，日志按实际问答或查询线索计数，不记录正文。
     const contextMessages = context.messages.filter(({ role }) => role !== "system").length;
     const attemptFields = { stage, attempt_id: info.id, model: model.id, round: beginModel(stage),
@@ -282,7 +290,11 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
     }
     try {
       await store.recordReceipt(info.id, receipt);
-      if (receipt.amountUsd !== null) charges.push({ ...info, ...receipt });
+      if (receipt.amountUsd !== null) {
+        const charge = { ...info, ...receipt };
+        if (guard) charges.unshift(charge);
+        else charges.push(charge);
+      }
     } catch (error) {
       accountingFailure = error;
       log.error({ event: "accounting.failed", stage, attempt_id: info.id, ...failureFields(error) }, "Model receipt write failed");
@@ -299,15 +311,18 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
     settle: () => settle(store, upstreams, charges),
     get requestFailure() { return requestFailure; },
 
-    async guard(question, previous) {
+    async startGuard(question, previous) {
+      // 提问计数和守卫流水提交后才允许并行推理。
+      const reserved = await reserve(guardModel, "guard", signal);
       const context = normalizeContext({
         systemPrompt: guardPrompt(settings),
         messages: [{ role: "user", content: JSON.stringify({ previous, current: question }), timestamp: Date.now() }],
       });
-      const verdict = await attempt(guardModel, context, "guard", () => {}, signal, {
-        maxTokens: 64, historyMessages: previous?.reply ? 2 : previous ? 1 : 0,
-      });
-      return verdict === "ALLOW";
+      const decision = attempt(guardModel, context, "guard", () => {}, signal, {
+        reserved, maxTokens: 64, historyMessages: previous?.reply ? 2 : previous ? 1 : 0,
+      }).then(verdict => verdict === "ALLOW");
+      approval = decision.catch(() => false);
+      return { decision };
     },
 
     stream(context, options, stage) {
@@ -317,22 +332,35 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
       if (reasoning) requestFailure = undefined;
       let started = false;
       const maxTokens = reasoning ? undefined : options?.maxTokens ?? reasoningModel.maxTokens;
-      void attempt(reasoningModel, context, stage, (event) => {
-        if (event.type !== "text_delta") return;
+      const forward = event => {
         if (!started) {
           started = true;
           stream.push({ type: "start", partial: event.partial });
         }
         stream.push(event);
-      }, callSignal, { maxTokens }).then(
-        (message) => stream.end(message),
-        (error) => {
-          // Pi can skip failed compaction and continue the answer.
-          const failure = error instanceof RequestError ? error : undefined;
-          if (failure && (reasoning || !requestFailure)) requestFailure = failure;
-          stream.end(failedMessage(reasoningModel, failure?.code, callSignal));
-        },
-      );
+      };
+      // Pi 取得完整消息就会执行工具，增量与最终消息都要等守卫放行。
+      let pending = [];
+      const ready = approval.then(allowed => {
+        if (allowed && !callSignal.aborted) {
+          for (const event of pending) forward(event);
+          pending = null;
+        }
+        return allowed;
+      });
+      const response = attempt(reasoningModel, context, stage, event => {
+        if (event.type !== "text_delta" || callSignal.aborted) return;
+        if (pending) pending.push(event);
+        else forward(event);
+      }, callSignal, { maxTokens }).catch(error => {
+        // Pi 可跳过失败的压缩。主模型截断时也要等守卫决定是否交付已生成的片段。
+        const failure = error instanceof RequestError ? error : undefined;
+        if (failure && (reasoning || !requestFailure)) requestFailure = failure;
+        return failedMessage(reasoningModel, failure?.code, callSignal);
+      });
+      Promise.all([response, ready]).then(([message, allowed]) => {
+        stream.end(allowed ? message : failedMessage(reasoningModel, "guard_denied", callSignal));
+      });
       return stream;
     },
   };

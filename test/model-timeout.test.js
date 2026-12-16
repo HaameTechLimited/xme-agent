@@ -36,7 +36,7 @@ async function startStream(t, { stage = "reasoning", remaining = Infinity } = {}
       recordReceipt: async (_, receipt) => receipts.push(receipt),
     },
   });
-  const reply = stage === "guard" ? run.guard("test").catch(error => error)
+  const reply = stage === "guard" ? run.startGuard("test").then(({ decision }) => decision).catch(error => error)
     : run.stream({ messages: [{ role: "user", content: "test" }] }, {}, stage).result();
   await flush();
   return {
