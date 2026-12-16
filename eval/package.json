@@ -1,0 +1,18 @@
+{
+  "name": "xme-agent-eval",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test *.test.js",
+    "cli": "PROMPTFOO_CONFIG_DIR=$PWD/.promptfoo PROMPTFOO_DISABLE_SHARING=true PROMPTFOO_DISABLE_TELEMETRY=true PROMPTFOO_DISABLE_UPDATE=true promptfoo",
+    "start": "node web.js",
+    "eval:remote": "npm run cli -- eval -c promptfooconfig.js --no-cache --no-progress-bar --max-concurrency 1 -o results-remote.json results-remote.html"
+  },
+  "devDependencies": {
+    "eventsource-parser": "3.1.1",
+    "promptfoo": "0.128.0"
+  },
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26"
+  }
+}

@@ -1,0 +1,6 @@
+.promptfoo/
+results*.json
+results*.html
+.env
+.env.*
+*.env

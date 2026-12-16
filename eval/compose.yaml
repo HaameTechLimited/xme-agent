@@ -1,0 +1,29 @@
+services:
+  xme-eval:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    networks:
+      - agent
+    ports:
+      - "127.0.0.1:15500:15500"
+    environment:
+      XME_EVAL_PASSWORD: ${XME_EVAL_PASSWORD:?Set a separate web password}
+      XME_EVAL_DEV_URL: ${XME_EVAL_DEV_URL:-}
+      XME_EVAL_DEV_TOKEN: ${XME_EVAL_DEV_TOKEN:-}
+      XME_EVAL_DEV_CUSTOMER_ID: ${XME_EVAL_DEV_CUSTOMER_ID:-}
+      XME_EVAL_TEST_URL: ${XME_EVAL_TEST_URL:-}
+      XME_EVAL_TEST_TOKEN: ${XME_EVAL_TEST_TOKEN:-}
+      XME_EVAL_TEST_CUSTOMER_ID: ${XME_EVAL_TEST_CUSTOMER_ID:-}
+      XME_EVAL_STAGING_URL: ${XME_EVAL_STAGING_URL:-}
+      XME_EVAL_STAGING_TOKEN: ${XME_EVAL_STAGING_TOKEN:-}
+      XME_EVAL_STAGING_CUSTOMER_ID: ${XME_EVAL_STAGING_CUSTOMER_ID:-}
+    volumes:
+      - evaluations:/app/eval/.promptfoo
+    restart: unless-stopped
+volumes:
+  evaluations:
+networks:
+  agent:
+    external: true
+    name: ${XME_EVAL_NETWORK:-xme-dev_default}
