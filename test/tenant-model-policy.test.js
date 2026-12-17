@@ -119,7 +119,7 @@ test("守卫与推理共用安全边界及最近一轮问答，提示词和输�
     },
     upstreams: {
       settings: async () => ({
-        guardModel: "owner/guard", reasoningModel: "owner/answer", periodId: "period",
+        guardModel: "owner/guard", reasoningModel: "openai/gpt-6-luna", periodId: "period",
         platform: { version: "p1", guardRules, systemPrompt: "平台回答提示词" },
         tenant: { version: "c1", guardRules: "CRM 守卫规则", systemPrompt: "租户回答提示词", tone: "CONCISE" },
       }),
@@ -137,9 +137,10 @@ test("守卫与推理共用安全边界及最近一轮问答，提示词和输�
   assert.equal(second.status, "blocked");
   assert.equal((await turns.start(subject, followUp, signal)).replay.status, "blocked");
   await turns.history(subject, input.conversationId, signal);
-  assert.deepEqual(calls.map(({ model }) => model), ["owner/guard", "owner/answer", "owner/guard"]);
+  assert.deepEqual(calls.map(({ model }) => model), ["owner/guard", "openai/gpt-6-luna", "owner/guard"]);
   for (const [call, question] of [[calls[0], input.message], [calls[2], followUp.message]]) {
     assert.deepEqual(call.provider, { allow_fallbacks: true, require_parameters: true });
+    assert.equal(call.service_tier, undefined);
     assert.deepEqual(call.reasoning, { enabled: false });
     assert.equal(call.max_completion_tokens ?? call.max_tokens, 64);
     assert.equal(call.response_format.type, "json_schema");
@@ -168,7 +169,8 @@ test("守卫与推理共用安全边界及最近一轮问答，提示词和输�
   assert.equal(calls[1].response_format, undefined);
   assert.doesNotMatch(calls[1].messages[0].content, /<cwd>/);
   assert.match(calls[1].messages[0].content, /平台回答提示词[\s\S]*租户回答提示词/);
-  assert.deepEqual(calls[1].provider, { allow_fallbacks: false });
+  assert.deepEqual(calls[1].provider, { allow_fallbacks: false, sort: "latency" });
+  assert.equal(calls[1].service_tier, "priority");
   assert.equal(calls[1].max_tokens, undefined);
   assert.equal(calls[1].max_completion_tokens, undefined);
 });

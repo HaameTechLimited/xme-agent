@@ -60,6 +60,7 @@ export function createOpenRouter(baseUrl, apiKey) {
 
     send(model, context, { stage, conversationId, signal, maxTokens, captureGeneration, captureUsage, captureResponse, onChunk }) {
       const guard = stage === "guard";
+      const priority = stage === "reasoning" && model.id === "openai/gpt-6-luna";
       // streamSimple 会自动补上 model.maxTokens，主模型的输出上限交给上游。
       const sendStream = stage === "reasoning" ? stream : streamSimple;
       return sendStream(model, context, {
@@ -70,11 +71,17 @@ export function createOpenRouter(baseUrl, apiKey) {
           ...payload,
           reasoning: guard ? { enabled: false } : { effort: "none" },
           ...(guard && { response_format: guardFormat }),
-          provider: { ...payload.provider, allow_fallbacks: guard, ...(guard && { require_parameters: true }) },
+          ...(priority && { service_tier: "priority" }),
+          provider: {
+            ...payload.provider,
+            allow_fallbacks: guard,
+            ...(guard && { require_parameters: true }),
+            ...(priority && { sort: "latency" }),
+          },
         }),
         onResponse: ({ status }) => captureResponse?.(status),
         onProviderStreamEvent: (chunk) => {
-          if (chunk?.choices?.length || chunk?.usage) onChunk();
+          if (chunk?.choices?.length || chunk?.usage) onChunk(chunk.service_tier);
           if (chunk?.usage) captureUsage(chunk.usage);
           captureGeneration(chunk?.id);
         },
@@ -226,6 +233,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
     log.info({ ...attemptFields, event: guard ? "guard.started" : "model.started",
       available_tools: context.tools?.length ?? 0 }, "Model call started");
     let httpStatus;
+    let serviceTier;
     let generationId = null;
     let counts = { inputTokens: null, outputTokens: null };
     function captureGeneration(id) {
@@ -247,7 +255,10 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
         stage,
         conversationId: turn.conversationId,
         signal: providerSignal,
-        onChunk: timeout.onChunk,
+        onChunk(tier) {
+          timeout.onChunk();
+          if (tier === "priority" || tier === "default") serviceTier = tier;
+        },
         maxTokens,
         captureGeneration,
         captureResponse(status) { httpStatus = status; },
@@ -290,6 +301,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
     recordTokens(counts);
     const finish = truncated ? "length" : message.rawStopReason ?? message.stopReason;
     const fields = { ...attemptFields, duration_ms: latencyMs, status: receipt.outcome, http_status: httpStatus,
+      service_tier: serviceTier,
       finish_reason: finishReasons.has(finish) ? finish : "unknown",
       input_tokens: counts.inputTokens, output_tokens: counts.outputTokens, reasoning_tokens: counts.reasoningTokens,
       cache_read_tokens: counts.cacheReadTokens, cache_write_tokens: counts.cacheWriteTokens, amount_usd: receipt.amountUsd };
