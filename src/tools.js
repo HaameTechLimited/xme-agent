@@ -180,8 +180,6 @@ function modelData(name, parameters, data) {
   return data;
 }
 
-const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
-
 // 与 CRM 按标题匹配的规则一致。只发送摘要，用户提问不会作为检索词自动转发。
 export function qaTitleHash(text) {
   const title = text.trim().replaceAll("？", "?").replace(/\?+$/, "").toLowerCase();
@@ -189,15 +187,7 @@ export function qaTitleHash(text) {
 }
 
 function searchTerms({ query, keywords = [] }) {
-  const terms = new Set([query.trim(), ...keywords.map(word => word.trim())]);
-  // 仅对模型选出的检索词分词，不将客户原始问题传给 CRM 检索。
-  if (terms.size === 1 && query.length >= 4) {
-    for (const { segment } of segmenter.segment(query)) {
-      if (/^\p{Script=Han}{2,}$/u.test(segment)) terms.add(segment);
-      if (terms.size === maxSearchTerms) break;
-    }
-  }
-  return [...terms];
+  return [...new Set([query, ...keywords].map(word => word.trim()))];
 }
 
 function createKnowledgeContext(searchKnowledge, readKnowledge) {

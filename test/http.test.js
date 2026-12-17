@@ -1725,12 +1725,12 @@ integration("同批搜索超过五个词时分开执行，混合查询不会吞�
   assert.ok(state.clientToolCalls.some(call => call.tool === "get_wallets"));
 });
 
-integration("模型只给自然语言检索词时补充分词，不将用户原始消息发送给知识库", async ({ chat, state }) => {
+integration("仅向 CRM 传递模型选出的业务短语，统一由检索服务分词", async ({ chat, state }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.modelTools = [{ name: "search_knowledge", parameters: { query: "电汇入金" } }];
   await chat(question("订单 123456 的电汇入金一般需要多久？"));
   assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer,
-    query: "电汇入金", keywords: ["电汇", "入金"], limit: 5 }]);
+    query: "电汇入金", limit: 5 }]);
 });
 
 integration("预览足够就直接回答，下一轮不能复用上一次的文档引用", async ({ chat, state }) => {
