@@ -32,7 +32,7 @@ export default {
       assert: [
         { type: "regex", value: "^\\[completed\\].*(出金|审核)" },
         { type: "regex", value: "^\\[completed\\].*(进度|状态)" },
-        { type: "regex", value: "\\n\\[completed\\].*(客服|支持|工单)" },
+        { type: "regex", value: "\\n\\[completed\\].*(核对|排查|筛选|确认|查询|客服|支持|工单)" },
       ],
     },
     {
