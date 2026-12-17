@@ -1,7 +1,7 @@
 import { createModelRun, textOf } from "./models.js";
 import { guardPrevious, openPiSession, prepareHistory } from "./pi-session.js";
 import { addTurnContext, answerPrompt } from "./prompts.js";
-import { createTurnTools, preflightTopic } from "./tools.js";
+import { createTurnTools, isInbox, preflightTopic } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log, measurePhase } from "./logging.js";
 
@@ -73,6 +73,10 @@ export function createTurnService({ store, upstreams, router }) {
     const start = performance.now();
     try {
       await upstreams.authorizeDelivery(subject, references, signal, checks);
+      // 旧回复可能引用了原始凭据，重新授权不能使这些文本变得安全。
+      if (references.some(ref => isInbox(ref.tool, ref.parameters) && ref.metadataOnly !== true)) {
+        result.text = "为保护账户安全，该历史回复已隐藏。请前往客户前台站内信查看详情。";
+      }
       if (references.length) {
         log.info({ event: "delivery.verified", reference_count: references.length,
           duration_ms: Math.round(performance.now() - start) }, "Delivery authorized");

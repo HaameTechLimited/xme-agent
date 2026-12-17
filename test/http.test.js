@@ -171,6 +171,9 @@ async function fixture(t) {
         if (state.denyBalances) return json(response, {}, 403);
         if (state.failWallet && tool === "get_wallets") return json(response, {}, 503);
         const accounts = state.accounts ?? [{ accountRef: "account-1", account: "973652048" }];
+        if (tool === "get_messages_and_announcements") {
+          return json(response, { rows: [{ id: "msg-1", title: "private-otp", content: "private-password", isRead: 0 }], total: 1 });
+        }
         if (tool === "get_fund_flows") {
           const type = url.searchParams.get("type");
           if (type === "trading" && !accounts.some(({ accountRef }) => accountRef === url.searchParams.get("accountId"))) {
@@ -2101,4 +2104,23 @@ integration("预检索不可用保留工具搜索，鉴权拒绝则终止，私�
   await chat(question("帮我查一下我的出金审核记录"));
   assert.equal(state.preflight, undefined);
   assert.equal(state.clientToolCalls[0].tool, "get_fund_audit_records");
+});
+
+integration("站内信原文不送模型，旧版回复在重放和历史中隐藏", async ({ state, chat, pool, get }) => {
+  state.modelTools = [{ name: "get_messages_and_announcements", parameters: {} }];
+  state.answerText = "您有一条未读站内信。";
+  const input = question("查未读站内信");
+  const reply = await chat(input);
+  assert.equal(deltaText(reply), state.answerText);
+  assert.doesNotMatch(JSON.stringify(state.models), /private-otp|private-password/);
+  const { conversationId, requestId } = reply.events.at(-1).data;
+  const history = async () => (await (await get("/internal/agent/conversations/" + conversationId + "/messages")).json()).items.at(-1).text;
+  assert.equal(await history(), state.answerText);
+  assert.equal(deltaText(await chat(input)), state.answerText);
+  await pool.execute(`UPDATE xme_agent_turn SET response_payload = JSON_SET(
+    JSON_REMOVE(response_payload, '$.references[0].metadataOnly'), '$.text', 'private-old-password') WHERE request_id = ?`, [requestId]);
+  const hidden = await history();
+  assert.match(hidden, /已隐藏/);
+  assert.equal(deltaText(await chat(input)), hidden);
+  assert.doesNotMatch(hidden, /private-old-password/);
 });
