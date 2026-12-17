@@ -54,7 +54,7 @@ export function createOpenRouter(baseUrl, apiKey) {
       return {
         id, name: id, api: "openai-completions", provider: "openrouter", baseUrl,
         reasoning: false, input: ["text"], cost: noCost, contextWindow: 32768, maxTokens: 2048,
-        compat: { openRouterRouting: { allow_fallbacks: false }, supportsUsageInStreaming: true },
+        compat: { supportsUsageInStreaming: true },
       };
     },
 
@@ -64,13 +64,13 @@ export function createOpenRouter(baseUrl, apiKey) {
       const sendStream = stage === "reasoning" ? stream : streamSimple;
       return sendStream(model, context, {
         apiKey, signal, maxTokens, maxRetries: 0, cacheRetention: "none",
-        // Pi 在关闭显式缓存时不转发 sessionId，单独为主模型设置 OpenRouter 路由亲和。
-        headers: stage === "reasoning" ? { "x-session-id": conversationId } : undefined,
+        // Pi 在关闭显式缓存时不转发 sessionId，为守卫和主模型显式传递会话亲和头。
+        headers: guard || stage === "reasoning" ? { "x-session-id": conversationId } : undefined,
         onPayload: (payload) => ({
           ...payload,
           reasoning: guard ? { enabled: false } : { effort: "none" },
           ...(guard && { response_format: guardFormat }),
-          provider: { ...payload.provider, allow_fallbacks: false, ...(guard && { require_parameters: true }) },
+          provider: { ...payload.provider, allow_fallbacks: guard, ...(guard && { require_parameters: true }) },
         }),
         onResponse: ({ status }) => captureResponse?.(status),
         onProviderStreamEvent: (chunk) => {

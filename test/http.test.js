@@ -199,7 +199,7 @@ async function fixture(t) {
         const body = await requestJson(request);
         state.models.push(body);
         state.sessionIds.push(request.headers["x-session-id"]);
-        assert.equal(body.provider.allow_fallbacks, false);
+        assert.equal(body.provider.allow_fallbacks, Boolean(body.response_format));
         assert.equal(Object.hasOwn(body, "models"), false);
         assert.equal(Object.hasOwn(body, "temperature"), false);
         assert.deepEqual(body.reasoning, body.response_format ? { enabled: false } : { effort: "none" });
@@ -672,7 +672,7 @@ integration("交易账户余额由主模型查询并结算，重送不重复扣�
   assert.equal((await chat({ ...input, message: "different" })).status, 409);
 });
 
-integration("仅主模型按会话发送亲和请求头，工具续跑和重启后追问复用同一个会话", async ({ chat, state, restart, runtime }) => {
+integration("守卫与主模型按会话发送亲和请求头，工具续跑和重启后追问复用同一个会话", async ({ chat, state, restart, runtime }) => {
   state.modelTools = [listWallets];
   const first = await chat(question("查钱包"));
   const { conversationId } = first.events.at(-1).data;
@@ -688,7 +688,7 @@ integration("仅主模型按会话发送亲和请求头，工具续跑和重启�
   const otherId = other.events.at(-1).data.conversationId;
   assert.notEqual(otherId, conversationId);
   assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages.at(-1)), /get_wallets/);
-  assert.deepEqual(state.sessionIds, [undefined, conversationId, conversationId, undefined, conversationId, undefined, otherId]);
+  assert.deepEqual(state.sessionIds, [conversationId, conversationId, conversationId, conversationId, conversationId, otherId, otherId]);
   assert.doesNotMatch(JSON.stringify(state.models), /cache_control|prompt_cache_key/);
 });
 
