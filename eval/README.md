@@ -2,11 +2,11 @@
 
 本项目提供 Dev 的 Remote Provider 和六个场景，直接使用 Promptfoo 原生界面。评测请求进入 Dev Agent 的 `POST /internal/agent/chat`，写入测试客户会话，按环境正常计费、限流和上报。无需另配模型密钥。
 
-## 用例 06 的知识库准备
+## CRM 客户业务评测
 
-在独立测试租户中发布并启用一条标题为「什么是交易」的 QA，确保没有其他同名问答。示例答案为「本平台将买入或卖出金融产品的行为称为蓝鲸交易。」“蓝鲸交易”仅用于测试，避免通用解释误通过。未准备该问答时，请在原生页面排除用例 06。
+[上传知识库与运行问答用例](crm-knowledge/README.md)覆盖 6 份客户指南和 8 条常见问答。用 `npm run eval:availability` 检查常规问答、多轮追问、跨语种与安全边界。用 `npm run eval:business` 对照专用测试客户的实际数据核验只读查询。直接测试 CRM Client 的排名和召回，请参阅[真实语料检索基线](crm-retrieval.md)。
 
-用例在同一会话连续问三次，每轮都要包含专属术语和买卖含义。回答可能沿用历史，单凭文本无法证明每轮都读到了 QA。验证直接命中时，逐一用 `metadata.turns` 中的 `requestId` 关联 Agent 的 `knowledge.qa_checked` 日志，核对三次的 `matched` 和 `loaded` 均为 true。
+原生示例 06 使用「出金审核通过就代表到账了吗」这条 QA。请先确保同名 QA 仅一条且已启用，未准备时可在页面排除示例 06。用例在同一会话先后使用无问号、中文和英文问号提问。逐轮用 `metadata.turns` 中的 `requestId` 关联 `knowledge.qa_checked` 日志，核对三次的 `matched` 和 `loaded` 均为 true。回答可能沿用历史，单凭文本无法证明每轮都读到了 QA。
 
 ## 多语言知识库评测
 

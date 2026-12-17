@@ -8,7 +8,10 @@
     "start": "npm run cli -- view --no --port 15500",
     "eval:knowledge": "node knowledge-eval.js",
     "eval:knowledge:chat": "node knowledge-eval.js chat",
-    "eval:remote": "npm run cli -- eval -c promptfooconfig.js --no-cache --no-progress-bar --max-concurrency 1 -o results-remote.json results-remote.html"
+    "eval:remote": "npm run cli -- eval -c promptfooconfig.js --no-cache --no-progress-bar --max-concurrency 1 -o results-remote.json results-remote.html",
+    "eval:crm:retrieval": "node knowledge-eval.js retrieval",
+    "eval:availability": "node knowledge-eval.js availability",
+    "eval:business": "node knowledge-eval.js business"
   },
   "devDependencies": {
     "eventsource-parser": "3.1.1",

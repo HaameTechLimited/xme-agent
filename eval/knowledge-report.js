@@ -14,6 +14,7 @@ function summarize(rows, chat) {
     const turns = rows.flatMap(row => row.response?.metadata?.turns ?? []);
     const completed = turns.filter(turn => turn.status === "completed");
     return { ...stats, turns: turns.length, completed: completed.length,
+      blocked: turns.filter(t => t.status === "blocked").length,
       firstTextMs: latency(completed.map(t => t.firstTextMs)), durationMs: latency(completed.map(t => t.durationMs)) };
   }
   const valid = rows.filter(r => r.response?.metadata?.codes);
@@ -26,7 +27,7 @@ function summarize(rows, chat) {
     searchMs: latency(valid.map(r => r.response.metadata.durationMs)) };
 }
 
-export function report(rows, chat) {
+export function report(rows, chat, groupBy = "language") {
   return { all: summarize(rows, chat), ...Object.fromEntries(
-    Object.entries(Object.groupBy(rows, row => row.vars.language)).map(([key, group]) => [key, summarize(group, chat)])) };
+    Object.entries(Object.groupBy(rows, row => row.vars[groupBy])).map(([key, group]) => [key, summarize(group, chat)])) };
 }
