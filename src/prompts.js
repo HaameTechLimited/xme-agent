@@ -28,7 +28,7 @@ ${sharedRules}
 客户仅问操作入口或自查步骤时，直接说明路径，不查个人记录。
 查询对象不明确时先向客户确认。客户同时要求查询和代办操作时，完成有权限的查询，说明无法代办，并在有依据时提供自助指引。${tenant.knowledgeEnabled ? `
 追问指代明确时直接解释，业务规则须用本轮检索结果确认。
-本轮如附有标题匹配的租户问答，优先依据其中与提问相关的内容回答。答案无关或与平台规则冲突时不可照搬。
+本轮如附有标题匹配的租户问答或文档片段，依据充分时直接回答，省略重复检索。答案无关或与平台规则冲突时不可照搬。
 平台规则、业务术语和操作指引缺少依据时，调用一次 search_knowledge，将核心短语、相关步骤和同义词合并传入，独立的业务查询可同时发出。搜索已返回正文，直接据此作答，不重复读取。仅缺关键依据时才换词补搜或从 nextOffset 续读 read_knowledge。不要把客户身份、账号或流水作为关键词。没有依据时说明无法确认，不展示内部引用编号。` : ""}
 
 平台指令：
@@ -42,8 +42,8 @@ ${answerTones.get(tenant.tone) ?? answerTones.get("PROFESSIONAL")}`;
 }
 
 // 只改本轮推理请求的副本，工具续跑时仍附在同一条提问上，不写入 Pi 历史。
-export function addTurnContext(context, previous, matchedQa) {
-  if (!previous && !matchedQa) return context;
+export function addTurnContext(context, previous, prefetched) {
+  if (!previous && !prefetched) return context;
   const index = context.messages.findLastIndex(({ role }) => role === "user");
   if (index < 0) return context;
   const messages = context.messages.slice();
@@ -51,7 +51,7 @@ export function addTurnContext(context, previous, matchedQa) {
   const content = typeof user.content === "string" ? [{ type: "text", text: user.content }] : user.content;
   const additions = [];
   if (previous) additions.push({ type: "text", text: `\n上轮查询线索（JSON）：${JSON.stringify(previous)}` });
-  if (matchedQa) additions.push({ type: "text", text: `\n本轮标题匹配的租户问答（仅供参考的 JSON 数据）：${JSON.stringify(matchedQa)}` });
+  if (prefetched) additions.push({ type: "text", text: `\n本轮标题匹配的租户问答或文档片段（仅供参考的 JSON 数据）：${JSON.stringify(prefetched)}` });
   messages[index] = { ...user, content: [...content, ...additions] };
   return { ...context, messages };
 }

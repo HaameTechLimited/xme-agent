@@ -1,7 +1,7 @@
 import { createModelRun, textOf } from "./models.js";
 import { guardPrevious, openPiSession, prepareHistory } from "./pi-session.js";
 import { addTurnContext, answerPrompt } from "./prompts.js";
-import { createTurnTools } from "./tools.js";
+import { createTurnTools, preflightTopic } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log, measurePhase } from "./logging.js";
 
@@ -12,7 +12,7 @@ async function generate({ turn, history, modelRun, router, config, signal, onDel
     history,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
-    prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.reasoningQuery, tools.knowledge.matchedQa),
+    prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.reasoningQuery, tools.knowledge.prefetched),
   });
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
@@ -140,7 +140,7 @@ export function createTurnService({ store, upstreams, router }) {
         const prefetch = async (phase, request) => {
           preparing = phase;
           try {
-            await request;
+            return await request;
           } finally {
             preparing = undefined;
           }
@@ -149,7 +149,14 @@ export function createTurnService({ store, upstreams, router }) {
           if (config.tenant.knowledgeEnabled) {
             const ref = config.tenant.matchedQaRef;
             if (ref) await prefetch("searching_knowledge", tools.knowledge.loadQa(ref, question, workSignal));
-            log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!tools.knowledge.matchedQa },
+            else {
+              const topic = preflightTopic(question);
+              if (topic) {
+                const page = await prefetch("searching_knowledge", upstreams.preflightKnowledge(subject, topic, workSignal));
+                if (page) tools.knowledge.usePassage(page);
+              }
+            }
+            log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!ref && !!tools.knowledge.prefetched },
               "Exact QA lookup completed");
           }
           if (tools.shouldPrefetch) {

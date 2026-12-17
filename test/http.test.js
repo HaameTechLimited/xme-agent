@@ -140,6 +140,11 @@ async function fixture(t) {
         state.qaHash = request.headers["x-xme-qa-sha256"];
         return json(response, state.tenantSettings[request.headers["x-tenant-code"]] ?? crmSettings);
       }
+      if (url.pathname === "/internal/xme/knowledge/preflight") {
+        assert.equal(request.headers.authorization, `Bearer ${state.crmToken}`);
+        state.preflight = await requestJson(request);
+        return json(response, state.preview ?? [], state.previewStatus ?? 200);
+      }
       if (url.pathname === "/internal/xme/knowledge/search" || url.pathname === "/internal/xme/knowledge/read") {
         assert.equal(request.method, "POST");
         assert.equal(request.headers.authorization, `Bearer ${state.crmToken}`);
@@ -457,6 +462,9 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
   assert.equal(summary.guard_calls, 1);
   assert.equal(summary.reasoning_calls, 4);
   assert.equal(summary.tool_calls, 2);
+  assert.equal(summary.knowledge_searches, 1);
+  assert.equal(summary.knowledge_preflights, 0);
+  assert.equal(summary.knowledge_reads, 0);
   assert.equal(summary.verification_calls, 2);
   assert.equal(summary.input_tokens, 50);
   assert.equal(summary.output_tokens, 25);
@@ -2063,4 +2071,39 @@ integration("上游 503 未给用量时保留未知，真实回执中的零仍�
   const success = state.usageEvents.find(e => e.stage === "reasoning" && e.dimension === reasoningModel && e.outcome === "success");
   assert.equal(success.inputTokens, 0);
   assert.equal(success.outputTokens, 0);
+});
+
+integration("出金自查只预取业务主题，完整章节直接交给主模型，知识原文不入快照", async ({ chat, state, pool }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.preview = [{ ...helpPage, excerpt: "预取专属片段。请前往审核记录中的出金审核。" }];
+  state.answerText = "在审核记录中查看出金审核。";
+  const reply = await chat(question("出金怎么这么慢，真让人生气！我自己在哪看审核进度？"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.deepEqual(state.preflight, { query: "出金审核进度" });
+  assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
+  assert.match(JSON.stringify(state.models.at(-1).messages), /预取专属片段/);
+  assert.doesNotMatch(JSON.stringify(state.models[0]), /预取专属片段/);
+  assert.equal(state.searches.length + state.reads.length + state.clientToolCalls.length, 0);
+  const [[row]] = await pool.query("SELECT entries FROM xme_agent_pi_session");
+  assert.doesNotMatch(JSON.stringify(row.entries), /预取专属片段/);
+});
+
+integration("预检索不可用保留工具搜索，鉴权拒绝则终止，私有查询不预取", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.previewStatus = 503;
+  state.modelTools = [wireSearch];
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "按银行要求汇款。" }];
+  const reply = await chat(question("在哪里查看电汇入金？"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.equal(state.preflight.query, "电汇入金");
+  assert.equal(state.searches.length, 1);
+  state.previewStatus = 403;
+  const denied = await chat(question("在哪里查看电汇入金？"));
+  assert.equal(denied.events.at(-1).data.code, "crm_access_denied");
+  assert.equal(state.searches.length, 1);
+  state.preflight = undefined;
+  state.modelTools = [{ name: "get_fund_audit_records", parameters: { type: "withdraw" } }];
+  await chat(question("帮我查一下我的出金审核记录"));
+  assert.equal(state.preflight, undefined);
+  assert.equal(state.clientToolCalls[0].tool, "get_fund_audit_records");
 });

@@ -190,8 +190,20 @@ function searchTerms({ query, keywords = [] }) {
   return [...new Set([query, ...keywords].map(word => word.trim()))];
 }
 
+// 只为明确的自助问题提取短语。多主题、个人查询和带标识的输入仍交由模型选工具。
+export function preflightTopic(question) {
+  if (question.length > 120 || /[\d@:/]|帮我查|替我查|我的|本人|订单号|账号|手机|邮箱|密码|验证码/.test(question)) return;
+  const topics = new Set(question.match(/出金|提现|入金|充值|转账/g));
+  if (topics.size > 1) return;
+  const match = /(?:在哪里|在哪儿?|怎么|如何)(?:查看|查询|查|看)?([\p{Script=Han}]{4,24})[？?。！!]?$/u.exec(question);
+  if (!match) return;
+  const topic = match[1];
+  if (topics.size === 1 && /^(?:审核|申请)(?:进度|状态|记录)$/.test(topic)) return [...topics][0] + topic;
+  return topic;
+}
+
 function createKnowledgeContext(searchKnowledge, readKnowledge) {
-  let matchedQa;
+  let prefetched;
   const candidates = new Set();
   const reads = new Set();
   const results = [];
@@ -200,16 +212,19 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
   const error = (code, message) => ({ content: content({ error: code, message }), details: {} });
 
   return {
-    get used() { return !!matchedQa || results.length > 0; },
+    get used() { return !!prefetched || results.length > 0; },
     get refs() { return [...reads]; },
-    get matchedQa() { return matchedQa; },
+    get prefetched() { return prefetched; },
     async loadQa(ref, question, signal) {
       const page = await readKnowledge({ ref, offset: 0, limit: 1200 }, signal);
       // 获取引用与读取之间，运营可能已经修改标题或停用条目。
       if (page.error || qaTitleHash(page.title) !== qaTitleHash(question)) return;
-      matchedQa = page;
-      candidates.add(ref);
-      reads.add(ref);
+      this.usePassage(page);
+    },
+    usePassage(page) {
+      prefetched = page;
+      candidates.add(page.ref);
+      reads.add(page.ref);
     },
     plan(calls) {
       batches.clear();
@@ -241,7 +256,7 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
         if (!query) return { content: content({ merged: "见本批首次检索结果" }), details: {} };
         result = await searchKnowledge({ query, keywords: keywords.length ? keywords : undefined }, signal);
       } else {
-        const covered = [matchedQa, ...results.flat()].find(page => page?.ref === ref && page.offset <= offset
+        const covered = [prefetched, ...results.flat()].find(page => page?.ref === ref && page.offset <= offset
           && (page.nextOffset === null ? offset < page.offset + page.excerpt.length : page.nextOffset >= offset + limit));
         if (covered) {
           reads.add(ref);
@@ -253,7 +268,7 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
       if (result.error === "knowledge_not_found") {
         candidates.delete(ref);
         reads.delete(ref);
-        if (matchedQa?.ref === ref) matchedQa = undefined;
+        if (prefetched?.ref === ref) prefetched = undefined;
         // 条目失效或读取越界时撤回已取片段，要求重新搜索。
         for (const [i, prior] of results.entries()) {
           if (Array.isArray(prior)) results[i] = prior.filter((hit) => hit.ref !== ref);

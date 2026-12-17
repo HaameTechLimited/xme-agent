@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { RequestError } from "./errors.js";
 import { isClientTool, qaTitleHash, resultIds, toolQueryType } from "./tools.js";
-import { beginTool, failureFields, log, traceId } from "./logging.js";
+import { beginKnowledge, beginTool, failureFields, log, traceId } from "./logging.js";
 
 const text = (value) => typeof value === "string";
 const amount = (value) => text(value) && /^-?\d{1,20}(?:\.\d{1,18})?$/.test(value);
@@ -16,7 +16,7 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
   if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error("Invalid adapter URL");
   }
-  return async (path, { method = "GET", subject, body, signal, expectedStatus, recoverable, qaHash } = {}) => {
+  return async (path, { method = "GET", subject, body, signal, expectedStatus, recoverable, qaHash, timeoutMs = 4000 } = {}) => {
     const headers = { Accept: "application/json", Authorization: `Bearer ${token}` };
     if (tenantProof) headers["X-XME-Tenant-Proof"] = tenantProof;
     const trace = traceId();
@@ -27,7 +27,7 @@ function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
     }
     if (qaHash) headers["X-XME-QA-SHA256"] = qaHash;
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    const deadline = AbortSignal.timeout(4000);
+    const deadline = AbortSignal.timeout(timeoutMs);
     const start = performance.now();
     let status;
     try {
@@ -101,15 +101,18 @@ export function createUpstreams(config) {
 
   async function knowledge(subject, operation, body, signal) {
     const start = performance.now();
-    const search = operation === "search";
+    const preflight = operation === "preflight";
+    const search = operation !== "read";
     const recoverable = { 400: "invalid_request", 404: search ? undefined : "knowledge_not_found" };
+    beginKnowledge(operation);
     log.info({ event: "knowledge.started", operation }, "Knowledge request started");
     try {
       const result = await crmClient("/internal/xme/knowledge/" + operation, {
         method: "POST", subject, body, signal, recoverable,
+        timeoutMs: preflight ? 450 : search ? 6000 : 4000,
       });
       const rows = search ? result : [result];
-      if (!Array.isArray(rows) || rows.length > 5) throw new RequestError(503, "knowledge_unavailable");
+      if (!Array.isArray(rows) || rows.length > (preflight ? 1 : 5)) throw new RequestError(503, "knowledge_unavailable");
       const passages = rows.map(({ ref, title, excerpt, offset, nextOffset }) => {
         if (!/^knowledge:[1-9]\d*$/.test(ref) || !text(title) || !text(excerpt) || !Number.isInteger(offset)
             || (nextOffset != null && !(Number.isInteger(nextOffset) && nextOffset > offset))
@@ -118,7 +121,7 @@ export function createUpstreams(config) {
         }
         return { ref, title: title.slice(0, 200), excerpt: excerpt.slice(0, 1200), offset, nextOffset: nextOffset ?? null };
       });
-      log.info({ event: search ? "knowledge.searched" : "knowledge.read", hits: passages.length,
+      log.info({ event: preflight ? "knowledge.preflight" : search ? "knowledge.searched" : "knowledge.read", hits: passages.length,
         keyword_count: search ? 1 + (body.keywords?.length ?? 0) : undefined,
         duration_ms: Math.round(performance.now() - start) }, "Knowledge request completed");
       if (passages.length && log.isLevelEnabled("debug")) {
@@ -130,7 +133,7 @@ export function createUpstreams(config) {
     } catch (error) {
       if (error instanceof RequestError && recoverable[error.status] === error.code) return { error: error.code };
       const failure = error instanceof RequestError && error.status === 403 ? error : new RequestError(503, "knowledge_unavailable");
-      log.warn({ event: "knowledge.failed", operation, duration_ms: Math.round(performance.now() - start),
+      log.warn({ event: preflight ? "knowledge.preflight_failed" : "knowledge.failed", operation, duration_ms: Math.round(performance.now() - start),
         ...failureFields(failure) }, "Knowledge request failed");
       throw failure;
     }
@@ -180,6 +183,16 @@ export function createUpstreams(config) {
         },
         limits: platform.limits,
       };
+    },
+
+    async preflightKnowledge(subject, query, signal) {
+      try {
+        const rows = await knowledge(subject, "preflight", { query }, signal);
+        return rows[0];
+      } catch (error) {
+        if (signal.aborted || error.status === 403) throw error;
+        // 预取超时或未命中时，保留模型的常规检索路径。
+      }
     },
 
     searchKnowledge(subject, { query, keywords }, signal) {

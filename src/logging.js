@@ -42,6 +42,7 @@ export function withTrace(incoming, callback, fields = {}) {
     sequence: 0,
     totals: {
       guard_calls: 0, reasoning_calls: 0, compaction_calls: 0, tool_calls: 0, verification_calls: 0,
+      knowledge_preflights: 0, knowledge_searches: 0, knowledge_reads: 0,
       input_tokens: 0, output_tokens: 0, missing_usage_calls: 0, charged_calls: 0, charged_credits: 0,
     },
   }, callback);
@@ -68,6 +69,13 @@ export async function measurePhase(field, run) {
 export function beginModel(stage) {
   const totals = context.getStore()?.totals;
   if (totals) return ++totals[stage + "_calls"];
+}
+
+const knowledgeCounters = { search: "knowledge_searches", read: "knowledge_reads", preflight: "knowledge_preflights" };
+
+export function beginKnowledge(operation) {
+  const totals = context.getStore()?.totals;
+  if (totals) totals[knowledgeCounters[operation]]++;
 }
 
 export function beginTool(verification) {
