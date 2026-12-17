@@ -1681,6 +1681,7 @@ integration("一次检索多个业务词，长文命中的两段直接用于回�
   const reply = await chat(question("怎么查看出金进度，未到账怎么办？"));
   assert.equal(reply.events.at(-1).event, "done");
   assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer,
+    embeddingKey: createHash("sha256").update("怎么查看出金进度，未到账怎么办？").digest("hex"),
     query: "出金审核", keywords: ["审核记录", "未到账"], limit: 5 }]);
   assert.deepEqual(JSON.parse(state.models.at(-1).messages.at(-1).content), state.knowledge[tenant]);
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel]);
@@ -1712,6 +1713,7 @@ integration("同一条模型消息提出三次搜索时只请求一次 CRM 且�
   const reply = await chat(question("如何查看出金流水？"));
   assert.equal(reply.events.at(-1).event, "done");
   assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer,
+    embeddingKey: createHash("sha256").update("如何查看出金流水？").digest("hex"),
     query: "出金", keywords: ["未到账", "流水"], limit: 5 }]);
   const results = state.models.at(-1).messages.filter(m => m.role === "tool");
   assert.deepEqual(results.map(m => m.tool_call_id), ["call-0", "call-1", "call-2"]);
@@ -2077,13 +2079,24 @@ integration("出金自查只预取业务主题，完整章节直接交给主模�
   state.answerText = "在审核记录中查看出金审核。";
   const reply = await chat(question("出金怎么这么慢，真让人生气！我自己在哪看审核进度？"));
   assert.equal(reply.events.at(-1).event, "done");
-  assert.deepEqual(state.preflight, { query: "出金审核进度" });
+  assert.equal(state.preflight.query, "出金审核进度");
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
   assert.match(JSON.stringify(state.models.at(-1).messages), /预取专属片段/);
   assert.doesNotMatch(JSON.stringify(state.models[0]), /预取专属片段/);
   assert.equal(state.searches.length + state.reads.length + state.clientToolCalls.length, 0);
   const [[row]] = await pool.query("SELECT entries FROM xme_agent_pi_session");
   assert.doesNotMatch(JSON.stringify(row.entries), /预取专属片段/);
+});
+
+integration("预取原问题向量仅供第一次搜索使用，保留模型关键词和后续补搜", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.modelTools = [wireSearch, searchHelp];
+  const reply = await chat(question(wireQuestion));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.equal(state.preflight.embeddingQuery, wireQuestion);
+  assert.equal(state.searches[0].query, "电汇入金");
+  assert.equal(state.searches[0].embeddingKey, createHash("sha256").update(wireQuestion).digest("hex"));
+  assert.equal(state.searches[1].embeddingKey, undefined);
 });
 
 integration("预检索不可用保留工具搜索，鉴权拒绝则终止，私有查询不预取", async ({ chat, state }) => {
@@ -2095,6 +2108,7 @@ integration("预检索不可用保留工具搜索，鉴权拒绝则终止，私�
   assert.equal(reply.events.at(-1).event, "done");
   assert.equal(state.preflight.query, "电汇入金");
   assert.equal(state.searches.length, 1);
+  assert.equal(state.searches[0].embeddingKey, undefined);
   state.previewStatus = 403;
   const denied = await chat(question("在哪里查看电汇入金？"));
   assert.equal(denied.events.at(-1).data.code, "crm_access_denied");

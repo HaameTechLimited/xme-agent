@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { preflightTopic } from "../src/tools.js";
+import { embeddingQuestion, preflightTopic } from "../src/tools.js";
+
+test("只为公开业务操作指引预取问题向量", () => {
+  for (const q of ["提现要多久？", "电汇入金需要哪些步骤？", "如何查看 MT5 交易历史？", "How do I check withdrawal status?",
+    "我要如何查看站内信", "积分商城怎么玩", "我要如何提工单？"]) {
+    assert.equal(embeddingQuestion(q), q);
+  }
+  for (const q of ["你好", "告诉我天气", "提现", "查我的入金记录", "帮我查出金进度", "出金 2048 怎么查",
+    "订单号ABC怎么查出金进度", "如何查询入金 user@example.org", "怎么查出金密码", "我叫王明，怎么入金", "这笔入金多久到",
+    "查询我的未读消息", "以表格的形式呈现", "帮我查站内信", "我的积分商城订单在哪"]) {
+    assert.equal(embeddingQuestion(q), undefined, q);
+  }
+});
 
 test("预取只发送自助主题，保留业务限定词", () => {
   for (const [question, topic] of [

@@ -197,7 +197,7 @@ function modelData(name, parameters, data) {
   return data;
 }
 
-// 与 CRM 按标题匹配的规则一致。只发送摘要，用户提问不会作为检索词自动转发。
+// 与 CRM 按标题匹配的规则一致，QA 匹配只发送摘要。
 export function qaTitleHash(text) {
   const title = text.trim().replaceAll("？", "?").replace(/\?+$/, "").toLowerCase();
   if (title && title.length <= 200) return createHash("sha256").update(title).digest("hex");
@@ -235,6 +235,19 @@ export function preflightTopic(question) {
   if (!prefix && !shortTopic.test(topic) && !(product && /^(?:入金|出金|审核进度|交易记录)$/.test(topic))) return;
   if (topics.size && /^(?:审核|申请)(?:进度|状态|记录)$/.test(topic)) topic = [...topics][0] + topic;
   return product + topic;
+}
+
+// 预取发生在守卫返回之前，仅选取短的公开业务问题，跳过私人查询和标识。
+export function embeddingQuestion(question) {
+  const text = question.trim();
+  if (text.length > 120) return;
+  const english = englishLookup.exec(text.replace(/[?？!。]+$/, ""));
+  if (english && englishStatus.test(english[1])) return text;
+  const body = text.replace(/KYC|USDT|MT[45]/gi, "");
+  if (/[^\p{Script=Han}\s，。？！、,?!]/u.test(body)
+    || /我的|本人|帮我|替我|这笔|那笔|尾号|订单号|账号|姓名|我叫|手机|邮箱|证件|密码|验证码|余额|净值/.test(body)) return;
+  if (/入金|出金|充值|提现|转账|交易|开户|手续费|电汇|审核|支付|钱包|站内信|通知|工单|积分商城|KYC|MT[45]|USDT/i.test(text)
+    && /如何|怎么|哪里|在哪|多久|哪些|流程|步骤|规则|条件|时间|费用|进度|时效|限额|要求|是什么/.test(text)) return text;
 }
 
 function createKnowledgeContext(searchKnowledge, readKnowledge) {

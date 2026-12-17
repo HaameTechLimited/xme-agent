@@ -187,18 +187,21 @@ export function createUpstreams(config) {
       };
     },
 
-    async preflightKnowledge(subject, query, signal) {
+    async preflightKnowledge(subject, query, signal, embeddingQuery) {
       try {
-        const rows = await knowledge(subject, "preflight", { query }, signal);
-        return rows[0];
+        const rows = await knowledge(subject, "preflight", { query, embeddingQuery }, signal);
+        if (rows[0]) return { page: rows[0] };
+        if (embeddingQuery && !rows.error) {
+          return { embeddingKey: createHash("sha256").update(embeddingQuery).digest("hex") };
+        }
       } catch (error) {
         if (signal.aborted || error.status === 403) throw error;
         // 预取超时或未命中时，保留模型的常规检索路径。
       }
     },
 
-    searchKnowledge(subject, { query, keywords }, signal) {
-      return knowledge(subject, "search", { query, keywords, limit: 5 }, signal);
+    searchKnowledge(subject, { query, keywords, embeddingKey }, signal) {
+      return knowledge(subject, "search", { query, keywords, embeddingKey, limit: 5 }, signal);
     },
 
     readKnowledge(subject, parameters, signal) {

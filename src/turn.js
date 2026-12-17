@@ -1,7 +1,7 @@
 import { createModelRun, textOf } from "./models.js";
 import { guardPrevious, openPiSession, prepareHistory } from "./pi-session.js";
 import { addTurnContext, answerPrompt } from "./prompts.js";
-import { createTurnTools, isInbox, preflightTopic } from "./tools.js";
+import { createTurnTools, embeddingQuestion, isInbox, preflightTopic } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log, measurePhase } from "./logging.js";
 
@@ -148,10 +148,16 @@ export function createTurnService({ store, upstreams, router }) {
         const question = turn.question;
         const history = await prepareHistory(priorEntries, config.tenant.knowledgeEnabled
           ? (ids) => store.knowledgeTurns(subject, turn.conversationId, ids) : undefined);
+        let embeddingKey;
         const tools = createTurnTools({
           config, signal: workSignal, question, conversationId: turn.conversationId, previous: history.prior?.data,
           fetchTool: (name, args, sig) => upstreams.clientTool(subject, name, args, sig),
-          searchKnowledge: (args, sig) => upstreams.searchKnowledge(subject, args, sig),
+          searchKnowledge: (args, sig) => {
+            // 补搜可能已经换了主题，只有首次搜索使用原问题向量。
+            const key = embeddingKey;
+            embeddingKey = undefined;
+            return upstreams.searchKnowledge(subject, { ...args, embeddingKey: key }, sig);
+          },
           readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
         });
         const { decision } = await modelRun.startGuard(question, guardPrevious(history, tools.previousQuery));
@@ -170,10 +176,13 @@ export function createTurnService({ store, upstreams, router }) {
             const ref = config.tenant.matchedQaRef;
             if (ref) await prefetch("searching_knowledge", tools.knowledge.loadQa(ref, question, workSignal));
             else {
-              const topic = preflightTopic(question);
+              const embeddingQuery = embeddingQuestion(question);
+              const topic = preflightTopic(question) ?? embeddingQuery;
               if (topic) {
-                const page = await prefetch("searching_knowledge", upstreams.preflightKnowledge(subject, topic, workSignal));
-                if (page) tools.knowledge.usePassage(page);
+                const preview = await prefetch("searching_knowledge",
+                  upstreams.preflightKnowledge(subject, topic, workSignal, embeddingQuery));
+                if (preview?.page) tools.knowledge.usePassage(preview.page);
+                embeddingKey = preview?.embeddingKey;
               }
             }
             log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!ref && !!tools.knowledge.prefetched },
