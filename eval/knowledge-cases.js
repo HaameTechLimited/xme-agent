@@ -1,0 +1,42 @@
+// 每组按中文、英文、西语、日语排列。每种语言保留直接提问和口语改写。
+const languages = ["zh", "en", "es", "ja"];
+const topics = [
+  ["WD-101",
+    "出金审核进度", "How can I check my withdrawal review status?", "¿Dónde puedo ver el estado de mi retiro?", "出金審査の進捗はどこで確認できますか？",
+    "提现申请送上去之后，怎么查还在不在审核？", "Where do I see whether my cash-out was approved?", "Solicité sacar dinero, ¿cómo sé si ya lo aprobaron?", "引き出し申請が承認済みかを調べたいです。"],
+  ["WD-102",
+    "出金审核通过但未到账", "My withdrawal was approved but hasn't arrived.", "Mi retiro se aprobó pero no he recibido el dinero.", "出金承認後も入金されません。",
+    "提现显示已批准，银行卡还没收到，找客服带什么？", "The payout is approved but my bank has nothing. What should I give support?", "El banco no recibió el retiro aprobado, ¿qué envío a soporte?", "承認された出金が銀行に届かない時、サポートに何を伝えればいい？"],
+  ["DP-103",
+    "国际电汇入金", "How do I fund my account by international wire?", "¿Cómo deposito por transferencia bancaria internacional?", "海外送金で入金する手順は？",
+    "境外汇款充值之后需要上传什么？", "Which bank receipt should I upload after a SWIFT deposit?", "Ya envié el depósito por SWIFT, ¿qué comprobante adjunto?", "銀行から海外送金した後に提出する控えは何ですか？"],
+  ["WL-104",
+    "钱包资金流水", "Where can I see my wallet transaction history?", "¿Cómo consulto los movimientos de la billetera?", "ウォレットの資金履歴はどこですか？",
+    "钱包余额为什么变了，怎么按币种查明细？", "Can I filter changes to my wallet balance by currency?", "¿Puedo filtrar los cambios de saldo de mi cartera por moneda?", "通貨別にウォレット残高の増減を調べたい。"],
+  ["PW-105",
+    "如何找回登录密码？", "How do I reset my login password?", "¿Cómo recupero mi contraseña de acceso?", "ログインパスワードを再設定するには？",
+    "忘记登录口令了怎么办？", "I forgot my password and can't sign in.", "No recuerdo la clave para entrar.", "パスワードを忘れてログインできません。"],
+  ["KY-106",
+    "提交实名认证需要什么材料？", "Which documents are required to verify my identity?", "¿Qué documentos necesito para verificar mi identidad?", "本人確認に必要な書類は？",
+    "做身份认证需要地址证明吗？", "Do I need proof of address for KYC?", "¿Hace falta un justificante de domicilio para el KYC?", "KYC には住所証明書も必要ですか？"],
+  ["TR-107",
+    "在哪里查看已平仓的历史交易？", "How do I view closed trades?", "¿Dónde veo las operaciones cerradas?", "決済済みの取引履歴を確認したい。",
+    "已结束的交易单能按时间查吗？", "Can I filter past trades by date?", "¿Puedo filtrar el historial de operaciones por fecha?", "過去の売買を期間で絞り込めますか？"],
+  ["DM-108",
+    "怎样开设模拟交易账户？", "How do I open a demo trading account?", "¿Cómo abro una cuenta de demostración?", "デモ口座の開設方法は？",
+    "想用虚拟资金练习，怎么开户？", "I want to practice trading with virtual money. How can I start?", "Quiero practicar con dinero virtual, ¿qué cuenta creo?", "仮想資金で練習するために口座を作りたい。"],
+  ["MS-109",
+    "怎样查看未读站内信？", "Where are unread messages in the platform inbox?", "¿Dónde veo los mensajes internos no leídos?", "サイト内の未読メッセージはどこですか？",
+    "消息中心能只显示没看过的信吗？", "Can I show only messages I haven't opened?", "¿Puedo mostrar solo los mensajes que aún no he abierto?", "まだ読んでいないお知らせだけ表示できますか？"],
+  ["TF-110",
+    "如何在钱包之间划转？", "How can I transfer money between wallets?", "¿Cómo transfiero fondos entre billeteras?", "ウォレット間で振替する方法は？",
+    "想把一个钱包的钱挪到另一个钱包，在哪操作？", "Where do I move funds from one wallet to another?", "Quiero pasar dinero de una cartera a otra, ¿dónde se hace?", "別のウォレットへ資金を移す画面はどこですか？"],
+  ["",
+    "怎么查快递进度？", "How do I track my parcel?", "¿Cómo consulto el seguimiento de mi paquete?", "荷物の配達状況を確認するには？",
+    "酒店订单怎么取消？", "How do I cancel my hotel booking?", "¿Cómo cancelo mi reserva de hotel?", "ホテルの予約をキャンセルするには？",
+    "今天会下雨吗？", "Will it rain today?", "¿Va a llover hoy?", "今日は雨が降りますか？"],
+];
+
+export const cases = topics.flatMap(([expected, ...questions]) => questions.map((question, i) => ({
+  language: languages[i % languages.length], question, expected,
+})));

@@ -8,6 +8,21 @@
 
 用例在同一会话连续问三次，每轮都要包含专属术语和买卖含义。回答可能沿用历史，单凭文本无法证明每轮都读到了 QA。验证直接命中时，逐一用 `metadata.turns` 中的 `requestId` 关联 Agent 的 `knowledge.qa_checked` 日志，核对三次的 `matched` 和 `loaded` 均为 true。
 
+## 多语言知识库评测
+
+在空的隔离 CRM 测试租户导入一次 [knowledge.sql](knowledge.sql)，启用客户 Agent，准备可用的测试客户。语料为 6 条中文 QA 与一份含 4 个章节的文档，各章节或答案包含唯一帮助编号。纯词法组在 CRM Client 不配置 `XME_EMBEDDING_API_KEY` 时运行。混合组为 CRM Client 注入该密钥并重启，等待异步向量任务完成后运行。模型为 `qwen/qwen3-embedding-8b`，`XME_EMBEDDING_MIN_COSINE` 默认 0.58。向量化和检索问题的 Embedding 请求会产生 OpenRouter 费用。请勿把合成规则导入业务租户。
+
+在 `eval` 目录使用以下两个独立命令，串行执行且关闭 Promptfoo 缓存。CRM Client 另有 10 分钟查询向量缓存，比较冷查询时在每组前重启隔离实例。运行前通过进程环境传入所需变量，容器内可用 `docker compose exec xme-eval` 运行相同的 npm 命令。
+
+| 命令 | 配置与评测范围 |
+|---|---|
+| `npm run eval:knowledge` | 设置 `XME_EVAL_CRM_URL`（CRM Client 地址）、`XME_EVAL_CRM_TOKEN`（对应内网服务凭据）、`XME_EVAL_TENANT_CODE`（保留前导零）、`XME_EVAL_DEV_CUSTOMER_ID`。直接请求 `/internal/xme/knowledge/search`，只发送合成问句，每次最多取 5 段，无主模型改写。 |
+| `npm run eval:knowledge:chat` | 使用下文三项 `XME_EVAL_DEV_*` 配置，连接同一测试租户的 Agent，真实调用会写入会话、消耗 Credit 并触发限流。共 12 组、16 轮，要求回答包含对应帮助编号。 |
+
+检索集共 92 条，中、英、西、日各 20 条正例与 3 条无关问题。正例按正文中的编号判断目标段落是否排第一（`top1Pct`）、是否在前五（`hitAt5Pct`）。无关问题只要返回任意段落即计入 `falseRecallPct`。HTTP 错误及无效响应单列 `errors`，不进入比率分母。检索断言要求正例进入前五、无关问题返回空。可分别跑纯词法和混合检索并对照日志核实是否发生向量降级。
+
+摘要分语言展示检索往返耗时、问答完成轮次的非空首字及完整时长，单位毫秒。p50、p95 使用最近秩，`n` 是有效样本数，未观察到首字的轮次不参与首字统计。小样本适合回归对比。结果保留在 Promptfoo History 和 `.promptfoo/<eval-id>-knowledge.json`，有未通过用例时命令返回非零状态。
+
 ## 在原生页面编辑问题
 
 1. 在 History 打开使用 `{{question}}` 的 Dev 评测，选择 **Eval actions → Edit and re-run → Add Test Cases**。旧版 `{{scenario}}` 记录仅供查阅。

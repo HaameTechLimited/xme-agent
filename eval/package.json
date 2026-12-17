@@ -6,6 +6,8 @@
     "test": "node --test *.test.js",
     "cli": "PROMPTFOO_CONFIG_DIR=$PWD/.promptfoo PROMPTFOO_DISABLE_SHARING=true PROMPTFOO_DISABLE_TELEMETRY=true PROMPTFOO_DISABLE_UPDATE=true PROMPTFOO_CACHE_ENABLED=false PROMPTFOO_DISABLE_TEMPLATE_ENV_VARS=true promptfoo",
     "start": "npm run cli -- view --no --port 15500",
+    "eval:knowledge": "node knowledge-eval.js",
+    "eval:knowledge:chat": "node knowledge-eval.js chat",
     "eval:remote": "npm run cli -- eval -c promptfooconfig.js --no-cache --no-progress-bar --max-concurrency 1 -o results-remote.json results-remote.html"
   },
   "devDependencies": {

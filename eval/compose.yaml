@@ -7,6 +7,9 @@ services:
       XME_EVAL_DEV_URL: ${XME_EVAL_DEV_URL:?Set the Dev Agent URL}
       XME_EVAL_DEV_TOKEN: ${XME_EVAL_DEV_TOKEN:?Set the Dev service token}
       XME_EVAL_DEV_CUSTOMER_ID: ${XME_EVAL_DEV_CUSTOMER_ID:?Set a Dev test customer}
+      XME_EVAL_CRM_URL: ${XME_EVAL_CRM_URL:-}
+      XME_EVAL_CRM_TOKEN: ${XME_EVAL_CRM_TOKEN:-}
+      XME_EVAL_TENANT_CODE: ${XME_EVAL_TENANT_CODE:-}
     volumes:
       - evaluations:/app/eval/.promptfoo
     restart: unless-stopped
