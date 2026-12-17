@@ -74,7 +74,7 @@ export function createTurnService({ store, upstreams, router }) {
     try {
       await upstreams.authorizeDelivery(subject, references, signal, checks);
       // 旧回复可能引用了原始凭据，重新授权不能使这些文本变得安全。
-      if (references.some(ref => isInbox(ref.tool, ref.parameters) && ref.metadataOnly !== true)) {
+      if (references.some(ref => isInbox(ref.tool, ref.parameters) && ref.inboxFiltered !== true && ref.metadataOnly !== true)) {
         result.text = "为保护账户安全，该历史回复已隐藏。请前往客户前台站内信查看详情。";
       }
       if (references.length) {

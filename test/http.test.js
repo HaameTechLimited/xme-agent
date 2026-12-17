@@ -172,7 +172,10 @@ async function fixture(t) {
         if (state.failWallet && tool === "get_wallets") return json(response, {}, 503);
         const accounts = state.accounts ?? [{ accountRef: "account-1", account: "973652048" }];
         if (tool === "get_messages_and_announcements") {
-          return json(response, { rows: [{ id: "msg-1", title: "private-otp", content: "private-password", isRead: 0 }], total: 1 });
+          return json(response, { rows: [
+            { id: "msg-1", title: "开户通知", content: "出于安全，不提供具体内容。", isRead: 0 },
+            { id: "msg-2", title: "平台通知", content: "周五维护", isRead: 0 },
+          ], total: 2 });
         }
         if (tool === "get_fund_flows") {
           const type = url.searchParams.get("type");
@@ -2120,19 +2123,20 @@ integration("预检索不可用保留工具搜索，鉴权拒绝则终止，私�
   assert.equal(state.clientToolCalls[0].tool, "get_fund_audit_records");
 });
 
-integration("站内信原文不送模型，旧版回复在重放和历史中隐藏", async ({ state, chat, pool, get }) => {
+integration("模型收到普通正文及受保护提示，未经过滤的历史回复仍隐藏", async ({ state, chat, pool, get }) => {
   state.modelTools = [{ name: "get_messages_and_announcements", parameters: {} }];
-  state.answerText = "您有一条未读站内信。";
+  state.answerText = "平台通知为周五维护，开户通知请到站内信查看。";
   const input = question("查未读站内信");
   const reply = await chat(input);
   assert.equal(deltaText(reply), state.answerText);
-  assert.doesNotMatch(JSON.stringify(state.models), /private-otp|private-password/);
+  assert.match(JSON.stringify(state.models.at(-1).messages), /周五维护/);
+  assert.match(JSON.stringify(state.models.at(-1).messages), /出于安全，不提供具体内容。/);
   const { conversationId, requestId } = reply.events.at(-1).data;
   const history = async () => (await (await get("/internal/agent/conversations/" + conversationId + "/messages")).json()).items.at(-1).text;
   assert.equal(await history(), state.answerText);
   assert.equal(deltaText(await chat(input)), state.answerText);
   await pool.execute(`UPDATE xme_agent_turn SET response_payload = JSON_SET(
-    JSON_REMOVE(response_payload, '$.references[0].metadataOnly'), '$.text', 'private-old-password') WHERE request_id = ?`, [requestId]);
+    JSON_REMOVE(response_payload, '$.references[0].inboxFiltered'), '$.text', 'private-old-password') WHERE request_id = ?`, [requestId]);
   const hidden = await history();
   assert.match(hidden, /已隐藏/);
   assert.equal(deltaText(await chat(input)), hidden);

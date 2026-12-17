@@ -5,7 +5,6 @@ import clientTools from "./mcp-tools.js";
 
 const TRADING = "get_trading_accounts";
 const WALLETS = "get_wallets";
-const inboxTopics = new Set(["账户安全通知", "交易账户通知", "资料审核通知", "入金通知", "出金通知", "内部转账通知"]);
 
 export function isInbox(name, parameters) {
   return name === "get_messages_and_announcements" && parameters?.type !== "announcements";
@@ -177,10 +176,10 @@ function createQueryContext({ previous, conversationId, question, enabled }) {
 
 function modelData(name, parameters, data) {
   if (isInbox(name, parameters)) {
-    // 即使 CRM 仍返回旧版消息，也不把自由文本传给模型。
+    // CRM 按收件记录的模板编号处理正文。
     const { rows, total, pageNum, pageSize, hasMore } = data;
-    return { total, pageNum, pageSize, hasMore, rows: rows.map(({ title, isRead, sendTime, expireTime }) =>
-      ({ title: inboxTopics.has(title) ? title : "站内信", isRead, sendTime, expireTime })) };
+    return { total, pageNum, pageSize, hasMore, rows: rows.map(({ title, content, isRead, sendTime, expireTime }) =>
+      ({ title, content, isRead, sendTime, expireTime })) };
   }
   if (name === WALLETS) return data.map(({ id, currency, balance }) => ({ id, currency, balance }));
   if (name === TRADING) {
@@ -399,7 +398,7 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
         const key = JSON.stringify([tool.name, parameters]);
         const ids = [...new Set([...(references.get(key)?.ids ?? []), ...resultIds(data)])];
         const reference = { tool: tool.name, parameters, ids };
-        if (isInbox(tool.name, parameters)) reference.metadataOnly = true;
+        if (isInbox(tool.name, parameters)) reference.inboxFiltered = true;
         references.set(key, reference);
         const projection = modelData(tool.name, parameters, data);
         context.record(tool.name, parameters, projection);

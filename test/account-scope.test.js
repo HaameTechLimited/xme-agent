@@ -186,15 +186,14 @@ test("追问线索按工具目录校验参数、日期和已读状态", async ()
   assert.deepEqual((await simulate([], { ...query, tool, isRead: "1" })).hint, { tool });
 });
 
-test("仅站内信返回安全分类和时间，默认查询不转发 CRM 旧版自由文本", async () => {
+test("站内信转发 CRM 按模板处理的标题和正文，保留已读状态，排除额外字段", async () => {
   const tool = "get_messages_and_announcements";
-  const page = { rows: [{ id: "a", title: "private-code", content: "private-password", isRead: 0 },
-    { id: "b", title: "交易账户通知", content: null, isRead: 1 }], total: 2, privateNote: "private-token" };
+  const rows = [{ title: "平台维护", content: "周五维护", isRead: 0 },
+    { title: "交易账户通知", content: "出于安全，不提供具体内容。", isRead: 1 }];
+  const page = { rows: rows.map(row => ({ ...row, rawContent: "private-password" })), total: 2, privateNote: "private-token" };
   for (const params of [{}, { type: "messages" }]) {
     const { data } = await simulate([[tool, params, page]]);
-    assert.doesNotMatch(JSON.stringify(data), /private-|content/);
-    assert.deepEqual(data.rows.map(row => row.title), ["站内信", "交易账户通知"]);
-    assert.equal(data.total, 2);
+    assert.deepEqual(data, { rows, total: 2 });
   }
   const announcements = { rows: [{ id: "1", title: "维护", content: "周五维护" }] };
   assert.deepEqual((await simulate([[tool, { type: "announcements" }, announcements]])).data, announcements);
