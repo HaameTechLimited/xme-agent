@@ -170,7 +170,7 @@ async function fixture(t) {
         state.lookups.push(request.headers["x-customer-id"]);
         if (state.denyBalances) return json(response, {}, 403);
         if (state.failWallet && tool === "get_wallets") return json(response, {}, 503);
-        const accounts = state.accounts ?? [{ accountRef: "account-1", account: "***2048" }];
+        const accounts = state.accounts ?? [{ accountRef: "account-1", account: "973652048" }];
         if (tool === "get_fund_flows") {
           const type = url.searchParams.get("type");
           if (type === "trading" && !accounts.some(({ accountRef }) => accountRef === url.searchParams.get("accountId"))) {
@@ -303,7 +303,7 @@ function captureTrace(t) {
   t.after(async () => {
     await close();
     configureLogging({ LOG_LEVEL: "silent" });
-    assert.doesNotMatch(JSON.stringify(records), /private-|account-1|\*\*\*2048|1250\.00|test-customer|synthetic-only/);
+    assert.doesNotMatch(JSON.stringify(records), /private-|account-1|\*\*\*2048|973652048|1250\.00|test-customer|synthetic-only/);
   });
   return records;
 }
@@ -696,12 +696,12 @@ integration("私有追问只按本轮重新获取的账户列表选择，重启�
   const answer = await chat(first);
   const { conversationId } = answer.events.at(-1).data;
   const [[snapshot]] = await pool.execute("SELECT entries FROM xme_agent_pi_session WHERE conversation_id = ?", [conversationId]);
-  assert.doesNotMatch(JSON.stringify(snapshot.entries), /1250\.00|本轮专有回答|secret-note|account-1|\*\*\*2048|reasoning\.encrypted/);
+  assert.doesNotMatch(JSON.stringify(snapshot.entries), /1250\.00|本轮专有回答|secret-note|account-1|\*\*\*2048|973652048|reasoning\.encrypted/);
   await restart();
   const count = state.models.length;
   assert.deepEqual((await chat(first)).events, answer.events);
   assert.equal(state.models.length, count);
-  state.accounts = [{ accountRef: "other", account: "***2048" }, { accountRef: "account-1", account: "***2048" }];
+  state.accounts = [{ accountRef: "other", account: "102048" }, { accountRef: "account-1", account: "973652048" }];
   state.answerText = "已查询最新流水";
   // 模型必须从真实请求中的上下文找到对象，不能预先指定第二轮的账户。
   state.modelTools = (messages, round) => {
@@ -950,8 +950,8 @@ integration("Pi 工具仅收到本轮必要字段，工具续跑仍受 Credit �
   const toolResult = messages.find(({ role }) => role === "tool");
   assert.equal(toolResult.tool_call_id, toolSignature.id);
   const balances = JSON.parse(toolResult.content);
-  assert.deepEqual(balances, [{ accountRef: "account-1", account: "***2048" }]);
-  assert(!JSON.stringify(state.models).includes("973652048"));
+  assert.deepEqual(balances, [{ accountRef: "account-1", account: "973652048" }]);
+  assert(!JSON.stringify(state.models[0]).includes("973652048"));
   assert(!JSON.stringify(state.models).includes(customer));
 });
 

@@ -4,8 +4,8 @@ import { createTurnTools } from "../src/tools.js";
 
 const config = { tenant: {}, platform: {} };
 const accounts = [
-  { accountRef: "A", account: "***2048", privateField: "secret", balance: "secret" },
-  { accountRef: "B", account: "***5678", privateField: "secret" },
+  { accountRef: "A", account: "973652048", accountDealPwd: "secret", accountReadPwd: "secret", balance: "secret" },
+  { accountRef: "B", account: "5678", privateField: "secret" },
 ];
 const signal = new AbortController().signal;
 async function fetchTool(name, params) {
@@ -24,9 +24,12 @@ test("only allowed account fields go to the model", async () => {
   const tools = createTurnTools({ config, fetchTool, signal });
   const tool = tools.definitions.find(({ name }) => name === "get_trading_accounts");
   const list = await tool.execute("1", {});
-  assert.doesNotMatch(list.content[0].text, /secret|balance/);
+  assert.deepEqual(JSON.parse(list.content[0].text), [
+    { accountRef: "A", account: "973652048" }, { accountRef: "B", account: "5678" },
+  ]);
   const detail = await tool.execute("2", { accountRef: "A" });
-  assert.match(detail.content[0].text, /12.00/);
+  assert.deepEqual(JSON.parse(detail.content[0].text),
+    { accountRef: "A", account: "973652048", currency: "USD", balance: "12.00" });
   assert.doesNotMatch(detail.content[0].text, /secret|5678/);
   assert.deepEqual(tools.references.map(({ ids }) => ids), [["A", "B"], ["A"]]);
 });
@@ -55,7 +58,7 @@ test("追问流水只注入本轮唯一授权的对象引用，守卫和会话�
       assert.equal(name, list[0]);
       assert.deepEqual(args, {});
       reads++;
-      return [{ ...accounts[1], account: "***2048" }, accounts[0]];
+      return [{ ...accounts[1], account: "112048" }, accounts[0]];
     } });
   assert.equal(tools.shouldPrefetch, true);
   await tools.prefetchSelection();
@@ -129,12 +132,18 @@ test("只查列表时，当前明确的尾号优先，重复尾号及普通四�
   const second = await simulate([list], first.query, { question: "这次查尾号 5678" });
   assert(!second.data.some((row) => row.previousSelection));
   assert.deepEqual((await simulate([list], second.query)).data.map((row) => row.previousSelection), [undefined, true]);
-  const duplicates = ["get_trading_accounts", {}, [...accounts, { accountRef: "C", account: "***2048" }]];
+  const duplicates = ["get_trading_accounts", {}, [...accounts, { accountRef: "C", account: "112048" }]];
   const ambiguous = await simulate([duplicates], second.query, { question: "查询尾号 2048 的账户" });
   assert(!ambiguous.data.some((row) => row.previousSelection));
   assert.equal(ambiguous.query.selection, undefined);
   const amount = await simulate([list], undefined, { question: "哪些账户有 2048 美元" });
   assert.equal(amount.query.selection, undefined);
+});
+
+test("明文交易账号不改变资金工具的掩码", async () => {
+  const row = { account: "973652048", inAccount: "***3333", outAccount: "***" };
+  const result = await simulate([["get_fund_audit_records", { type: "transfer" }, { rows: [row] }]]);
+  assert.deepEqual(result.data.rows, [{ ...row, account: "***2048" }]);
 });
 
 test("上笔查询仅保存允许的查询意图和日期，不保留单号、交易记录、工具参数自由文本", async () => {

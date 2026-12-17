@@ -59,6 +59,12 @@ export function resultIds(data) {
 
 const accountFields = new Set(["account", "inAccount", "outAccount"]);
 
+function maskFundAccount(key, value) {
+  if (!accountFields.has(key) || value == null || String(value).startsWith("***")) return value;
+  const number = String(value);
+  return "***" + (number.length > 4 ? number.slice(-4) : "");
+}
+
 function isDateFilter(value) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) return false;
   const iso = value.replace(" ", "T") + ".000Z";
@@ -353,8 +359,7 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
         references.set(key, { tool: tool.name, parameters, ids });
         const projection = modelData(tool.name, parameters, data);
         context.record(tool.name, parameters, projection);
-        const content = JSON.stringify(projection, (key, value) =>
-          accountFields.has(key) && value != null && !String(value).startsWith("***") ? "***" + String(value).slice(-4) : value);
+        const content = JSON.stringify(projection, tool.name === TRADING ? undefined : maskFundAccount);
         return { content: [{ type: "text", text: content }], details: {} };
       } catch (error) {
         failure ??= error instanceof RequestError ? error : new RequestError(503, "crm_unavailable");
