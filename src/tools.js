@@ -11,8 +11,8 @@ const filters = new Map(clientTools.map(({ name, parameters }) => [name, paramet
 const keyword = { type: "string", minLength: 1, maxLength: 120, pattern: "\\S" };
 const maxSearchTerms = 5;
 const searchTool = {
-  name: "search_knowledge", label: "搜索知识库", executionMode: "sequential",
-  description: "一次搜索一个核心业务词 query 和最多 4 个相关词 keywords，例如出金、审核记录、资金流水、未到账。返回按相关度排序的最多 5 个段落，同一文档可有多段。内容足够就直接回答。",
+  name: "search_knowledge", label: "搜索知识库",
+  description: "一次搜索一个核心业务词 query 和最多 4 个相关词 keywords，例如出金审核、审核记录、资金流水、未到账。一次返回最多 5 段正文，每段最多 1200 字，内容足够就直接回答。",
   parameters: {
     type: "object", properties: { query: keyword, keywords: { type: "array", items: keyword, maxItems: maxSearchTerms - 1 } },
     required: ["query"], additionalProperties: false,
@@ -22,7 +22,7 @@ const knowledgeTools = [
   searchTool,
   {
     name: "read_knowledge", label: "读取知识库", executionMode: "sequential",
-    description: "用本轮搜索命中的 ref 读取正文。字符偏移 offset 从 0 开始，可减小 offset 回读前文，向后续读用 nextOffset，null 表示已到末尾。每次最多 1200 字符。",
+    description: "仅在搜索返回的正文不足时用本轮命中的 ref 补读。字符偏移 offset 从 0 开始，可减小 offset 回读前文，向后续读用 nextOffset，null 表示已到末尾。每次最多 1200 字符。",
     parameters: {
       type: "object", properties: {
         ref: { type: "string" },
@@ -223,10 +223,11 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
     },
     plan(calls) {
       batches.clear();
-      if (calls.length < 2 || calls.some(call => call.name !== searchTool.name)) return;
-      // Pi 顺序执行工具，保留每个调用 ID，仅在首个结果里传入合并后的正文。
+      const searches = calls.filter(call => call.name === searchTool.name);
+      if (searches.length < 2 || calls.some(call => call.name === "read_knowledge")) return;
+      // 业务工具可与搜索同时执行。合并搜索时仅第一条回执携带正文。
       const terms = new Set();
-      for (const call of calls) {
+      for (const call of searches) {
         let args;
         try {
           args = validateToolArguments(searchTool, call);
@@ -236,7 +237,7 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
         for (const term of [args.query, ...(args.keywords ?? [])]) terms.add(term.trim());
         if (terms.size > maxSearchTerms) return;
       }
-      calls.forEach(({ id }, i) => batches.set(id, i ? [] : [...terms]));
+      searches.forEach(({ id }, i) => batches.set(id, i ? [] : [...terms]));
     },
     async execute(name, parameters, signal, callId) {
       const { ref, offset = 0, limit = 1200 } = parameters;
@@ -250,6 +251,12 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
         if (!query) return { content: content({ merged: "见本批首次检索结果" }), details: {} };
         result = await searchKnowledge({ query, keywords: keywords.length ? keywords : undefined }, signal);
       } else {
+        const covered = [matchedQa, ...results.flat()].find(page => page?.ref === ref && page.offset <= offset
+          && (page.nextOffset === null ? offset < page.offset + page.excerpt.length : page.nextOffset >= offset + limit));
+        if (covered) {
+          reads.add(ref);
+          return { content: content({ ref, nextOffset: covered.nextOffset, message: "已返回该段正文，请直接使用。" }), details: {} };
+        }
         result = await readKnowledge({ ref, offset, limit }, signal);
       }
       if (result.error === "invalid_request") return error(result.error, "请修正关键词或读取范围后重试。");
@@ -287,11 +294,11 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
 }
 
 // HTTP 请求并发执行，按模型调用顺序交给引用与追问逻辑，避免网络时序改变上次选中的对象。
-function orderedReads(fetch) {
+function orderedReads() {
   const waiting = [];
   let active = 0;
   let previous = Promise.resolve();
-  return async (name, args, signal) => {
+  return async (signal, fetch) => {
     const before = previous;
     const done = Promise.withResolvers();
     previous = done.promise;
@@ -299,7 +306,7 @@ function orderedReads(fetch) {
     else active++;
     try {
       signal.throwIfAborted();
-      return await fetch(name, args, signal);
+      return await fetch();
     } finally {
       if (waiting.length) waiting.shift()();
       else active--;
@@ -313,7 +320,6 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
   const enabled = (name) => [config.platform, config.tenant].every(({ toolNames }) => toolNames?.includes(name) ?? true);
   const context = createQueryContext({ previous, conversationId, question, enabled });
   const references = new Map();
-  const knowledge = createKnowledgeContext(searchKnowledge, readKnowledge);
   let failure;
   let usedPrivateData = false;
   let currentList;
@@ -321,7 +327,8 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
   const shouldPrefetch = !previous?.carried && !config.tenant.matchedQaRef && followsSelection(context.hint, question);
   const fetchCurrent = (name, args, sig) => currentList && name === context.hint.listTool && !Object.keys(args).length
     ? currentList : fetchTool(name, args, sig);
-  const read = orderedReads(fetchCurrent);
+  const read = orderedReads();
+  const knowledge = createKnowledgeContext((args, sig) => read(sig, () => searchKnowledge(args, sig)), readKnowledge);
   const available = clientTools.filter(({ name }) => enabled(name));
   if (config.tenant.knowledgeEnabled) available.push(...knowledgeTools);
   const definitions = available.map((tool) => ({
@@ -332,7 +339,7 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
         const scopedSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
         if (!isClientTool(tool.name)) return await knowledge.execute(tool.name, parameters, scopedSignal, callId);
         usedPrivateData = true;
-        const data = await read(tool.name, parameters, scopedSignal);
+        const data = await read(scopedSignal, () => fetchCurrent(tool.name, parameters, scopedSignal));
         if (tool.name === TRADING && parameters.accountRef && data?.accountRef !== parameters.accountRef) {
           throw new RequestError(403, "account_access_denied");
         }

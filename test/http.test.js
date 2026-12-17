@@ -16,7 +16,7 @@ import { createUpstreams } from "../src/upstreams.js";
 const databaseUrl = process.env.XME_TEST_DATABASE_URL;
 assert.ok(databaseUrl, "Set XME_TEST_DATABASE_URL to a dedicated xme_agent_test database");
 const guardModel = "deepseek/deepseek-v4.1-flash-1214";
-const reasoningModel = "deepseek/deepseek-v4.1-flash-1214";
+const reasoningModel = "openai/gpt-6-luna";
 const toolSignature = {
   type: "reasoning.encrypted", id: "call-0", index: 0, data: "dG9vbC1zaWduYXR1cmU=",
 };
@@ -1457,9 +1457,9 @@ integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解�
   assert.doesNotMatch(JSON.stringify(saved.entries), /旧预览材料|选择入金账号|电汇入金|knowledge:1/);
 
   await restart();
-  state.knowledge[tenant] = [{ ...helpPage, excerpt: "新版指南，选择收款钱包或交易账号" }];
-  state.page = { ...helpPage, excerpt: "新正文只应当轮可见" };
-  state.modelTools = [wireSearch, { name: "read_knowledge", parameters: { ref: helpPage.ref } }];
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "新版指南，选择收款钱包或交易账号", nextOffset: 16 }];
+  state.page = { ...helpPage, offset: 16, excerpt: "新正文只应当轮可见" };
+  state.modelTools = [wireSearch, { name: "read_knowledge", parameters: { ref: helpPage.ref, offset: 16 } }];
   state.answerText = "第二步是选择资金要存入的钱包或交易账号。";
   const followup = "第二步能详细解释一下吗？";
   const second = await chat(question(followup, conversationId));
@@ -1681,6 +1681,17 @@ integration("一次检索多个业务词，长文命中的两段直接用于回�
   assert.match(state.models.at(-1).messages.at(-1).content, /新指引/);
 });
 
+integration("搜索已返回的完整段落不会再次请求 CRM 或重复填入模型", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, offset: 780, excerpt: "完整操作步骤" }];
+  state.modelTools = [searchHelp, { name: "read_knowledge", parameters: { ref: helpPage.ref, offset: 780 } }];
+  const reply = await chat(question("帮助页怎么用？"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.equal(state.reads.length, 0);
+  const context = JSON.stringify(state.models.at(-1).messages);
+  assert.equal(context.split("完整操作步骤").length, 2);
+});
+
 integration("同一条模型消息提出三次搜索时只请求一次 CRM 且保留每个工具回执", async ({ chat, state }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.knowledge[tenant] = [{ ...helpPage, excerpt: "凭证材料" }];
@@ -1701,9 +1712,10 @@ integration("同批搜索超过五个词时分开执行，混合查询不会吞�
   state.modelTools = [{ ...search, also: [searchHelp] }];
   assert.equal((await chat(question("请介绍入金流程"))).events.at(-1).event, "done");
   assert.deepEqual(state.searches.map(({ query }) => query), ["入金", "帮助页"]);
-  state.modelTools = [{ ...searchHelp, also: [listWallets] }];
+  state.modelTools = [{ ...searchHelp, also: [listWallets, { ...searchHelp, parameters: { query: "费用" } }] }];
   assert.equal((await chat(question("请查钱包和帮助信息"))).events.at(-1).event, "done");
   assert.equal(state.searches.length, 3);
+  assert.deepEqual(state.searches.at(-1).keywords, ["费用"]);
   assert.ok(state.clientToolCalls.some(call => call.tool === "get_wallets"));
 });
 

@@ -7,7 +7,7 @@ import { createTurnTools } from "../src/tools.js";
 
 const config = { tenant: { knowledgeEnabled: true }, platform: {} };
 
-test("Pi 允许只读业务工具并发，含知识搜索或读取的批次仍按顺序执行", async t => {
+test("Pi 并发执行独立业务查询与知识搜索，依赖搜索结果的续读保留顺序", async t => {
   const tools = createTurnTools({ config, signal: new AbortController().signal });
   const router = createOpenRouter("https://models.test/api/v1", "test-key");
   const pi = await openPiSession({
@@ -17,7 +17,7 @@ test("Pi 允许只读业务工具并发，含知识搜索或读取的批次仍�
   t.after(() => { pi.unsubscribe(); pi.session.dispose(); });
   assert.equal(pi.session.agent.toolExecution, "parallel");
   const sequential = pi.session.agent.state.tools.filter(tool => tool.executionMode === "sequential");
-  assert.deepEqual(sequential.map(tool => tool.name), ["search_knowledge", "read_knowledge"]);
+  assert.deepEqual(sequential.map(tool => tool.name), ["read_knowledge"]);
 });
 
 test("同轮 CRM 最多四路并发，先返回的请求释放名额，引用及追问线索按原顺序记录", async () => {
