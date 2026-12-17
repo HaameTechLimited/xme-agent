@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { createRuntime } from "./runtime.js";
 import { loadEnvironment } from "./environment.js";
 import { startUsageReporting } from "./usage.js";
+import { drainSettlements } from "./models.js";
 import { createTurnService } from "./turn.js";
 import { configureLogging, failureFields, log } from "./logging.js";
 
@@ -33,6 +34,7 @@ if (!process.exitCode) {
     process.once(signal, () => {
       stopUsage();
       server.close(async () => {
+        await drainSettlements();
         await runtime.pool.end();
         await closeLogging();
       });

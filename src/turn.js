@@ -86,27 +86,44 @@ export function createTurnService({ store, upstreams, router }) {
 
   return {
     async start(subject, input, signal) {
-      const previous = await store.existing(subject, input);
+      // 读取 CRM 配置时并行查幂等记录。SaaS 余额需晚于本地扣费水位，重放不请求余额。
+      const lookup = Promise.all([store.existing(subject, input), store.creditWatermark()]);
+      const load = (needed) => measurePhase("settings_ms", () => upstreams.settings(subject, signal, input.message, needed));
+      const settings = load(lookup.then(([previous]) => !previous)).catch(error => ({ error }));
+      const [previous, watermark] = await lookup;
       if (previous) {
         await verifyStored(subject, previous.result, signal);
         return { replay: previous };
       }
-      const config = await measurePhase("settings_ms", () => upstreams.settings(subject, signal, input.message));
+      let config = await settings;
+      if (config.error) throw config.error;
+      const begin = (watermark) => {
+        signal.throwIfAborted();
+        return store.begin(subject, input, { availableCredit: config.availableCredit, watermark });
+      };
+      let turn;
+      try {
+        turn = await begin(watermark);
+      } catch (error) {
+        if (!error.retryCredit) throw error;
+        const next = await store.creditWatermark();
+        config = await load(true);
+        turn = await begin(next);
+      }
       log.info({ event: "runtime.loaded", knowledge_enabled: config.tenant.knowledgeEnabled,
         guard_model: config.guardModel, reasoning_model: config.reasoningModel }, "Runtime loaded");
       log.debug({ event: "runtime.versions", platform_version: config.platform.version,
         tenant_version: config.tenant.version }, "Configuration versions");
       log.info({ event: "credit.checked", available: true }, "Credit available");
-      signal.throwIfAborted();
-      const turn = await store.begin(subject, input);
       if (turn.status !== "running") {
         await verifyStored(subject, turn.result, signal);
         return { replay: turn };
       }
-      return { turn, config, isNew: !input.conversationId };
+      const { sessionEntries, ...current } = turn;
+      return { turn: current, config, sessionEntries };
     },
 
-    async run(subject, { turn, config, isNew }, signal, onDelta, modelDeadline, onStatus = () => {}) {
+    async run(subject, { turn, config, sessionEntries: priorEntries }, signal, onDelta, modelDeadline, onStatus = () => {}) {
       let emitted = "";
       let preambleLength = 0;
       let status = "completed";
@@ -125,8 +142,7 @@ export function createTurnService({ store, upstreams, router }) {
       };
       try {
         const question = turn.question;
-        const entries = isNew ? [] : await store.piSession(turn.conversationId);
-        const history = await prepareHistory(entries, config.tenant.knowledgeEnabled
+        const history = await prepareHistory(priorEntries, config.tenant.knowledgeEnabled
           ? (ids) => store.knowledgeTurns(subject, turn.conversationId, ids) : undefined);
         const tools = createTurnTools({
           config, signal: workSignal, question, conversationId: turn.conversationId, previous: history.prior?.data,
@@ -199,7 +215,7 @@ export function createTurnService({ store, upstreams, router }) {
       }
       if (stop.signal.aborted) checkpoint = undefined;
 
-      // 复核与结算相互独立。私有答复通过复核即可交付，终态仍等待结算及持久化。
+      // 私有答复通过复核后才交付，已落库的模型费用在后台结算。
       const deliver = async () => {
         if (failure || status !== "completed") return;
         if (result.references.length) progress("verifying");
@@ -211,11 +227,11 @@ export function createTurnService({ store, upstreams, router }) {
         }
         result.text = emitted;
       };
-      const [delivery, settlement] = await Promise.allSettled([deliver(), measurePhase("settlement_ms", () => modelRun.settle())]);
-      if (delivery.status === "rejected") failure = delivery.reason;
-      if (settlement.status === "rejected") {
-        log.error({ event: "accounting.failed", ...failureFields(settlement.reason) }, "Turn settlement failed");
-        failure ??= settlement.reason;
+      modelRun.settleAsync();
+      try {
+        await deliver();
+      } catch (error) {
+        failure = error;
       }
       if (failure) {
         if (!(failure instanceof RequestError) && !signal.aborted) {

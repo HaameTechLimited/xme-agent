@@ -142,11 +142,12 @@ export function createUpstreams(config) {
   return {
     clientTool,
 
-    async settings(subject, signal, question) {
+    async settings(subject, signal, question, needsRuntime = true) {
       const [local, platform] = await Promise.all([
         crmAccess(subject, signal, question),
-        saas(tenantPath + "/runtime", { signal }),
+        Promise.resolve(needsRuntime).then(needed => needed && saas(tenantPath + "/runtime", { signal })),
       ]);
+      if (!(await needsRuntime)) return;
       if (local.enabled === false || platform?.enabled === false) throw new RequestError(403, "agent_disabled");
       if (!policyText(local.systemPrompt) || !text(local.version) || !toolNames(local.toolNames)
           || (local.knowledgeEnabled !== undefined && typeof local.knowledgeEnabled !== "boolean")) {
@@ -169,6 +170,7 @@ export function createUpstreams(config) {
       }
       return {
         periodId: credit.periodId,
+        availableCredit: credit.available,
         guardModel: platform.guardModel,
         reasoningModel: platform.reasoningModel,
         platform: {

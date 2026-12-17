@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createHttpServer } from "../src/http.js";
 import { configureLogging } from "../src/logging.js";
-import { createOpenRouter, reconcileAttempts } from "../src/models.js";
+import { createOpenRouter, drainSettlements, reconcileAttempts } from "../src/models.js";
 import { createAgentPool, createRuntime } from "../src/runtime.js";
 import { AgentStore } from "../src/store.js";
 import { reportUsage } from "../src/usage.js";
@@ -267,6 +267,7 @@ async function fixture(t) {
   let server = await newServer();
   let serviceUrl = await listen(server);
   t.after(async () => {
+    await drainSettlements();
     await Promise.all([new Promise((resolve) => server.close(resolve)), new Promise((resolve) => upstream.close(resolve)), pool.end()]);
   });
   const headers = { Authorization: `Bearer ${serviceSecret}`, "X-Customer-Id": customer, "Content-Type": "application/json" };
@@ -284,7 +285,9 @@ async function fixture(t) {
     openChat,
     async chat(input, override = {}) {
       const response = await openChat(input, override);
-      return { status: response.status, events: events(await response.text()) };
+      const result = { status: response.status, events: events(await response.text()) };
+      await drainSettlements();
+      return result;
     },
   };
 }
@@ -350,10 +353,10 @@ test("守卫截断、非法枚举、空结果及上游异常可区分，SSE 仍�
       assert.equal(failed.finish_reason, finishReason);
       assert.equal(failed.output_tokens, 64);
     }
-    assert.equal(logs.at(-1).guard_calls, 1);
+    assert.equal(logs.findLast(r => r.event === "chat.failed").guard_calls, 1);
     assert.equal(deltaText(reply), "");
     assert.equal(state.clientToolCalls.length, 0);
-    assert.ok(logs.at(-1).reasoning_calls <= 1);
+    assert.ok(logs.findLast(r => r.event === "chat.failed").reasoning_calls <= 1);
   }
 });
 
@@ -419,14 +422,13 @@ test("提问限流、知识库失败及结算失败分别定位，未确认费�
   state.modelTools = [searchHelp];
   await chat(question("private-query"));
   assert.equal(logs.find((row) => row.event === "knowledge.failed")?.error_code, "knowledge_unavailable");
-  assert.equal(logs.at(-1).reasoning_calls, 1);
+  assert.equal(logs.findLast(r => r.event === "chat.failed").reasoning_calls, 1);
 
   state.knowledgeUnavailable = false;
   state.rejectChargeStage = "reasoning";
   await chat(question("private-query"));
-  assert.equal(logs.at(-1).charged_calls, 0);
-  assert.equal(logs.at(-1).charged_credits, 0);
-  assert.ok(logs.some(row => row.event === "accounting.failed"));
+  assert.equal(logs.findLast(r => r.event === "chat.completed").charged_calls, 0);
+  assert.ok(logs.some(row => row.event === "credit.pending"));
 
   state.rejectChargeStage = null;
   state.settings = { ...settings, limits: { perMinute: 1, perDay: 1 } };
@@ -457,7 +459,7 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
   assert.equal(all("tool.completed").filter((item) => item.verification).length, 2);
   assert.equal(all("tool.completed")[0].result_count, 1);
   assert.equal(all("delivery.verified").length, 1);
-  const summary = logs.at(-1);
+  const summary = all("chat.completed")[0];
   assert.equal(summary.event, "chat.completed");
   assert.equal(summary.guard_calls, 1);
   assert.equal(summary.reasoning_calls, 4);
@@ -468,8 +470,9 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
   assert.equal(summary.verification_calls, 2);
   assert.equal(summary.input_tokens, 50);
   assert.equal(summary.output_tokens, 25);
-  assert.equal(summary.charged_credits, 1.4);
-  for (const field of ["settings_ms", "startup_ms", "settlement_ms", "finish_ms", "first_text_ms", "last_text_ms"]) {
+  assert.equal(all("credit.settled")[0].charged_credits, 1.4);
+  assert.ok(all("credit.settled")[0].settlement_ms >= 0);
+  for (const field of ["settings_ms", "startup_ms", "finish_ms", "first_text_ms", "last_text_ms"]) {
     assert.ok(summary[field] >= 0 && summary[field] <= summary.duration_ms, field);
   }
   assert.equal(summary.first_text_ms, summary.last_text_ms);
@@ -827,7 +830,7 @@ integration("守卫未决时允许主模型并行完成，但拒绝时丢弃文�
   assert.equal(state.chargeCalls.length, 1);
 });
 
-integration("私有查询复核与结算并行，复核通过后先交付正文，结算结束才发 done", async ({ openChat, state, runtime }) => {
+integration("私有查询复核后交付正文和 done，无需等待结算，未结算费用占用额度", async ({ openChat, state, runtime }) => {
   const release = Promise.withResolvers();
   const charge = runtime.upstreams.chargeBatch.bind(runtime.upstreams);
   let settling = false;
@@ -839,30 +842,23 @@ integration("私有查询复核与结算并行，复核通过后先交付正文�
   state.modelTools = [listWallets];
   state.answerText = "已查到您的钱包";
   const response = await openChat(question("查一下我的钱包"), { "X-Agent-Progress": "1" });
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let output = "";
   const timeout = setTimeout(release.resolve, 2500);
   try {
-    while (!output.includes("event: delta")) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      output += value;
-    }
+    const reply = events(await response.text());
     assert.ok(settling);
     assert.equal(state.chargeCalls.length, 0);
-    assert.deepEqual(events(output).map(e => e.data.phase ?? e.event), ["querying_accounts", "verifying", "delta"]);
+    assert.deepEqual(reply.map(e => e.data.phase ?? e.event), ["querying_accounts", "verifying", "delta", "done"]);
+    assert.equal(deltaText({ events: reply }), state.answerText);
     assert.equal(state.clientToolCalls.length, 2);
+    state.available = 1;
+    const next = await openChat(question("新问题"));
+    assert.equal(next.status, 409);
+    assert.equal((await next.json()).code, "credit_exhausted");
   } finally {
     clearTimeout(timeout);
     release.resolve();
+    await drainSettlements();
   }
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    output += value;
-  }
-  assert.equal(deltaText({ events: events(output) }), state.answerText);
-  assert.equal(events(output).at(-1).event, "done");
 });
 
 integration("守卫拒绝会中止在途推理，流式片段不下发，保留调用 ID 补账", async ({ state, chat, pool, runtime }) => {
@@ -897,8 +893,7 @@ integration("私有正文已交付后结算失败，重放和历史仍按最新�
   const reply = await chat(input);
   assert.equal(deltaText(reply), state.answerText);
   const end = reply.events.at(-1);
-  assert.equal(end.event, "interrupted");
-  assert.equal(end.data.code, "saas_unavailable");
+  assert.equal(end.event, "done");
   state.denyBalances = true;
   assert.equal((await chat(input)).status, 403);
   const history = await (await get("/internal/agent/conversations/" + end.data.conversationId + "/messages")).json();
@@ -1352,7 +1347,7 @@ integration("含压缩的批次失败后所有回执都能逐笔补账", async (
   await seedLongSession(pool, conversationId);
   state.rejectChargeStage = "compaction";
   const followUp = await chat(question("接下来如何处理？", conversationId));
-  assert.equal(followUp.events.at(-1).data.code, "saas_unavailable");
+  assert.equal(followUp.events.at(-1).event, "done");
   const batch = state.chargeCalls.at(-1);
   assert.deepEqual(batch.map(item => item.stage), ["guard", "compaction", "reasoning"]);
   assert.equal((await runtime.store.pendingAttempts()).length, batch.length);

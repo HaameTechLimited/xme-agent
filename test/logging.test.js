@@ -87,9 +87,9 @@ test("chat records BLOCK separately from invalid verdicts and redacts request an
   const verdicts = ['{"verdict":"BLOCK"}', "private-malformed-answer"];
   const turns = createTurnService({
     store: {
+      creditWatermark: async () => "2026-01-01 00:00:00.000000",
       existing: async () => undefined,
       begin: async (_, input) => ({ id: randomUUID(), conversationId: randomUUID(), status: "running", question: input.message }),
-      piSession: async () => undefined,
       newAttempt: async () => {}, recordReceipt: async () => {}, finish: async () => true,
     },
     upstreams: {
@@ -130,7 +130,7 @@ test("chat records BLOCK separately from invalid verdicts and redacts request an
   assert.ok(blocked.includes(guard.request_id) && blocked.includes(guard.conversation_id));
   assert.equal(records.at(-1).status, "blocked");
   assert.equal(records.at(-1).level, "INFO");
-  for (const field of ["startup_ms", "settings_ms", "settlement_ms", "finish_ms"]) {
+  for (const field of ["startup_ms", "settings_ms", "finish_ms"]) {
     assert.ok(Number.isInteger(records.at(-1)[field]), field);
   }
   assert.equal(records.at(-1).first_text_ms, undefined);

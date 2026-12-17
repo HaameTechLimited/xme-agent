@@ -105,11 +105,11 @@ test("守卫与推理共用安全边界及最近一轮问答，提示词和输�
   const turns = createTurnService({
     router: createOpenRouter("https://models.test/api/v1", "test-key"),
     store: {
+      creditWatermark: async () => "2026-01-01 00:00:00.000000",
       existing: async (_, request) => finished.get(request.clientMessageId),
       begin: async (_, request) => ({ id: request.clientMessageId, question: request.message,
-        conversationId: request.conversationId, status: "running" }),
+        conversationId: request.conversationId, status: "running", sessionEntries: entries }),
       history: async () => ({ items: [] }),
-      piSession: async () => entries,
       newAttempt: async () => {}, recordGeneration: async () => {}, recordReceipt: async () => {},
       finish: async (turn, status, result, snapshot) => {
         if (snapshot) entries = snapshot;

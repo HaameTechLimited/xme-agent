@@ -94,17 +94,40 @@ export class AgentStore {
     });
   }
 
-  async begin(subject, input) {
+  async creditWatermark() {
+    const [row] = await rows(this.pool, "SELECT CAST(UTC_TIMESTAMP(6) AS CHAR) AS watermark");
+    return row.watermark;
+  }
+
+  // 每租户独立库。读取 SaaS 余额期间刚确认的扣费可能尚未反映在余额中，临界时重读一次。
+  async checkCredit(db, { availableCredit, watermark }) {
+    const [state] = await rows(db, `
+      SELECT COALESCE(SUM(amount_usd), 0) * 100 >= CAST(? AS DECIMAL(38,18)) AS exhausted,
+             COUNT(charged_at) AS confirmed
+      FROM xme_agent_model_attempt
+      WHERE (charged_at IS NULL OR charged_at >= ?) AND amount_usd IS NOT NULL
+    `, [availableCredit, watermark]);
+    if (state.exhausted) {
+      const error = new RequestError(409, "credit_exhausted");
+      error.retryCredit = state.confirmed > 0;
+      throw error;
+    }
+  }
+
+  async begin(subject, input, credit) {
     const id = randomUUID();
     const conversationId = input.conversationId ?? randomUUID();
     try {
       return await this.transaction(async (db) => {
+        let sessionEntries;
         if (input.conversationId) {
           const [conversation] = await rows(db, `
-            SELECT active_request_id AS active, active_until <= UTC_TIMESTAMP(6) AS expired
-            FROM xme_agent_conversation WHERE conversation_id = ? AND customer_id = ? FOR UPDATE
+            SELECT c.active_request_id AS active, c.active_until <= UTC_TIMESTAMP(6) AS expired, s.entries
+            FROM xme_agent_conversation c LEFT JOIN xme_agent_pi_session s ON s.conversation_id = c.conversation_id
+            WHERE c.conversation_id = ? AND c.customer_id = ? FOR UPDATE
           `, [conversationId, subject.customerId]);
           if (!conversation) throw new RequestError(404, "conversation_not_found");
+          sessionEntries = conversation.entries ?? [];
           if (conversation.active) {
             if (!conversation.expired) throw new RequestError(409, "conversation_busy");
             await this.recoverExpired(db, conversationId, conversation.active);
@@ -119,11 +142,12 @@ export class AgentStore {
           INSERT INTO xme_agent_turn(request_id, conversation_id, customer_id, client_message_id, question, status)
           VALUES (?, ?, ?, ?, ?, 'running')
         `, [id, conversationId, subject.customerId, input.clientMessageId, input.message]);
+        await this.checkCredit(db, credit);
         await rows(db, `
           UPDATE xme_agent_conversation SET active_request_id = ?,
           active_until = TIMESTAMPADD(SECOND, 120, UTC_TIMESTAMP(6)) WHERE conversation_id = ?
         `, [id, conversationId]);
-        return { id, conversationId, question: input.message, status: "running" };
+        return { id, conversationId, question: input.message, status: "running", sessionEntries };
       });
     } catch (error) {
       if (error.code !== "ER_DUP_ENTRY" && error.code !== "conversation_busy") throw error;

@@ -3,7 +3,7 @@ import { createAssistantMessageEventStream, InMemoryCredentialStore, normalizeCo
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { stream, streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { RequestError } from "./errors.js";
-import { beginModel, failureFields, log, recordCharge, recordTokens, withTrace } from "./logging.js";
+import { beginModel, failureFields, log, recordCharge, recordTokens, traceSummary, withTrace } from "./logging.js";
 import { isKnownTool } from "./tools.js";
 import { guardPrompt } from "./prompts.js";
 
@@ -139,6 +139,26 @@ async function settle(store, upstreams, charges) {
     log.info({ event: "credit.charged", request_id: charge.requestId, attempt_id: charge.id,
       stage: charge.stage, amount_usd: charge.amountUsd }, "Credit charge confirmed");
   }
+}
+
+// 回执已落库。进程退出或请求失败时，补账任务按原 attemptId 继续处理。
+const settlements = new Set();
+
+function settleAsync(store, upstreams, charges) {
+  if (!charges.length) return;
+  const start = performance.now();
+  const fields = () => ({ attempts: charges.length, settlement_ms: Math.round(performance.now() - start) });
+  const task = settle(store, upstreams, charges).then(() => {
+    const { charged_calls, charged_credits } = traceSummary();
+    log.info({ event: "credit.settled", ...fields(), charged_calls, charged_credits }, "Credit batch settled");
+  }, error => {
+    log.error({ event: "credit.pending", ...fields(), ...failureFields(error) }, "Credit batch pending reconciliation");
+  }).finally(() => settlements.delete(task));
+  settlements.add(task);
+}
+
+export function drainSettlements() {
+  return Promise.allSettled(settlements);
 }
 
 const modelTimeoutMs = { guard: 12_000, reasoning: 60_000, compaction: 20_000 };
@@ -308,7 +328,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
 
   return {
     reasoningModel,
-    settle: () => settle(store, upstreams, charges),
+    settleAsync: () => settleAsync(store, upstreams, charges),
     get requestFailure() { return requestFailure; },
 
     async startGuard(question, previous) {
