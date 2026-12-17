@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { RequestError } from "./errors.js";
+import { measurePhase } from "./logging.js";
 
 const turnFields = "request_id AS id, conversation_id AS conversationId, question, status, response_payload AS result";
 const conversationPageSize = 20;
@@ -21,12 +22,12 @@ export class AgentStore {
     this.pool = pool;
   }
 
-  async transaction(work) {
-    const db = await this.pool.getConnection();
+  async transaction(phase, work) {
+    const db = await measurePhase(phase + "_pool_ms", () => this.pool.getConnection());
     try {
       await db.beginTransaction();
       const result = await work(db);
-      await db.commit();
+      await measurePhase(phase + "_commit_ms", () => db.commit());
       return result;
     } catch (error) {
       await db.rollback();
@@ -79,7 +80,7 @@ export class AgentStore {
       throw new RequestError(409, "request_conflict");
     }
     if (turn.status !== "running") return turn;
-    return this.transaction(async (db) => {
+    return this.transaction("replay", async (db) => {
       const [conversation] = await rows(db, `
         SELECT active_request_id AS active, active_until <= UTC_TIMESTAMP(6) AS expired
         FROM xme_agent_conversation WHERE conversation_id = ? FOR UPDATE
@@ -118,7 +119,7 @@ export class AgentStore {
     const id = randomUUID();
     const conversationId = input.conversationId ?? randomUUID();
     try {
-      return await this.transaction(async (db) => {
+      return await this.transaction("begin", async (db) => {
         let sessionEntries;
         if (input.conversationId) {
           const [conversation] = await rows(db, `
@@ -142,7 +143,7 @@ export class AgentStore {
           INSERT INTO xme_agent_turn(request_id, conversation_id, customer_id, client_message_id, question, status)
           VALUES (?, ?, ?, ?, ?, 'running')
         `, [id, conversationId, subject.customerId, input.clientMessageId, input.message]);
-        await this.checkCredit(db, credit);
+        await measurePhase("credit_check_ms", () => this.checkCredit(db, credit));
         await rows(db, `
           UPDATE xme_agent_conversation SET active_request_id = ?,
           active_until = TIMESTAMPADD(SECOND, 120, UTC_TIMESTAMP(6)) WHERE conversation_id = ?
@@ -198,18 +199,18 @@ export class AgentStore {
   }
 
   async finish(turn, status, result, sessionEntries) {
-    return this.transaction(async (db) => {
-      const [conversation] = await rows(db, `
+    return this.transaction("finish", async (db) => {
+      const [conversation] = await measurePhase("finish_lock_ms", () => rows(db, `
         SELECT active_request_id AS active FROM xme_agent_conversation WHERE conversation_id = ? FOR UPDATE
-      `, [turn.conversationId]);
+      `, [turn.conversationId]));
       if (conversation.active !== turn.id) return false;
       await rows(db, `UPDATE xme_agent_turn SET status = ?, response_payload = ? WHERE request_id = ?`, [status, JSON.stringify(result), turn.id]);
       if (sessionEntries) {
         const snapshot = JSON.stringify(sessionEntries);
-        await rows(db, `
+        await measurePhase("finish_snapshot_ms", () => rows(db, `
           INSERT INTO xme_agent_pi_session(conversation_id, entries) VALUES (?, ?)
           ON DUPLICATE KEY UPDATE entries = ?
-        `, [turn.conversationId, snapshot, snapshot]);
+        `, [turn.conversationId, snapshot, snapshot]));
       }
       await rows(db, `
         UPDATE xme_agent_conversation SET active_request_id = NULL, active_until = NULL WHERE conversation_id = ?
@@ -266,8 +267,8 @@ export class AgentStore {
     `, [id, requestId, periodId, stage, modelId]);
     // 每条新提问只在调用守卫前计一次，推理、工具续跑和压缩仍逐次记账。
     if (stage !== "guard") return insert(this.pool);
-    return this.transaction(async (db) => {
-      await this.checkRate(db, subject, limits);
+    return this.transaction("guard", async (db) => {
+      await measurePhase("rate_limit_ms", () => this.checkRate(db, subject, limits));
       return insert(db);
     });
   }

@@ -429,6 +429,7 @@ test("提问限流、知识库失败及结算失败分别定位，未确认费�
   await chat(question("private-query"));
   assert.equal(logs.find((row) => row.event === "knowledge.failed")?.error_code, "knowledge_unavailable");
   assert.equal(logs.findLast(r => r.event === "chat.failed").reasoning_calls, 1);
+  assert.equal(logs.find(row => row.event === "tool.execution_completed")?.execution_status, "upstream_failed");
 
   state.knowledgeUnavailable = false;
   state.rejectChargeStage = "reasoning";
@@ -442,6 +443,31 @@ test("提问限流、知识库失败及结算失败分别定位，未确认费�
   assert.equal(logs.find((row) => row.event === "model.rejected")?.error_code, "agent_rate_limited");
   assert.equal(logs.at(-1).guard_calls, 0);
   assert.equal(logs.at(-1).reasoning_calls, 0);
+});
+
+test("Pi 校验失败、合并搜索与命中正文复用可区分，不记录原始工具参数", async t => {
+  const { state, chat } = await fixture(t);
+  const logs = captureTrace(t);
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [{ ...helpPage, excerpt: "private-content" }];
+  state.modelTools = [
+    { name: "search_knowledge", parameters: { keywords: ["private-keyword"] } },
+    { ...searchHelp, also: [{ name: "search_knowledge", parameters: { query: "private-query" } }] },
+    null,
+    { name: "read_knowledge", parameters: { ref: helpPage.ref } },
+  ];
+  const reply = await chat(question("private-question"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.equal(state.searches.length, 1);
+  assert.equal(state.reads.length, 0);
+  const executions = logs.filter(r => r.event === "tool.execution_completed");
+  assert.deepEqual(executions.map(r => r.execution_status).sort(), ["merged", "reused", "success", "validation_failed"]);
+  assert.equal(executions[0].error_code, "invalid_arguments");
+  assert.equal(executions[0].upstream_called, false);
+  assert.equal(executions.find(r => r.upstream_called).keyword_count, 2);
+  assert.equal(executions.filter(r => r.upstream_called).length, 1);
+  assert.equal(new Set(executions.map(r => r.tool_call_id)).size, 4);
+  assert.ok(executions.every(r => r.duration_ms >= 0 && r.round >= 1));
 });
 
 test("同一 trace 记录模型决策、工具、知识、复核和已确认费用，重放不重复计算", async (t) => {
@@ -471,14 +497,17 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
   assert.equal(summary.reasoning_calls, 4);
   assert.equal(summary.tool_calls, 2);
   assert.equal(summary.knowledge_searches, 1);
-  assert.equal(summary.knowledge_preflights, 0);
+  assert.equal(summary.knowledge_preflights, 1);
   assert.equal(summary.knowledge_reads, 0);
   assert.equal(summary.verification_calls, 2);
   assert.equal(summary.input_tokens, 50);
   assert.equal(summary.output_tokens, 25);
   assert.equal(all("credit.settled")[0].charged_credits, 1.4);
   assert.ok(all("credit.settled")[0].settlement_ms >= 0);
-  for (const field of ["settings_ms", "startup_ms", "finish_ms", "first_text_ms", "last_text_ms"]) {
+  for (const field of ["settings_ms", "startup_ms", "finish_ms", "first_text_ms", "last_text_ms",
+    "existing_lookup_ms", "credit_watermark_ms", "crm_access_ms", "saas_runtime_ms", "begin_transaction_ms",
+    "credit_check_ms", "history_load_ms", "guard_reserve_ms", "rate_limit_ms", "pi_session_init_ms",
+    "begin_pool_ms", "guard_pool_ms", "finish_pool_ms", "finish_lock_ms", "finish_snapshot_ms", "finish_commit_ms"]) {
     assert.ok(summary[field] >= 0 && summary[field] <= summary.duration_ms, field);
   }
   assert.equal(summary.first_text_ms, summary.last_text_ms);
@@ -1684,7 +1713,6 @@ integration("一次检索多个业务词，长文命中的两段直接用于回�
   const reply = await chat(question("怎么查看出金进度，未到账怎么办？"));
   assert.equal(reply.events.at(-1).event, "done");
   assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer,
-    embeddingKey: createHash("sha256").update("怎么查看出金进度，未到账怎么办？").digest("hex"),
     query: "出金审核", keywords: ["审核记录", "未到账"], limit: 5 }]);
   assert.deepEqual(JSON.parse(state.models.at(-1).messages.at(-1).content), state.knowledge[tenant]);
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel]);
@@ -1716,7 +1744,6 @@ integration("同一条模型消息提出三次搜索时只请求一次 CRM 且�
   const reply = await chat(question("如何查看出金流水？"));
   assert.equal(reply.events.at(-1).event, "done");
   assert.deepEqual(state.searches, [{ tenantCode: tenant, customerId: customer,
-    embeddingKey: createHash("sha256").update("如何查看出金流水？").digest("hex"),
     query: "出金", keywords: ["未到账", "流水"], limit: 5 }]);
   const results = state.models.at(-1).messages.filter(m => m.role === "tool");
   assert.deepEqual(results.map(m => m.tool_call_id), ["call-0", "call-1", "call-2"]);
@@ -2076,13 +2103,39 @@ integration("上游 503 未给用量时保留未知，真实回执中的零仍�
   assert.equal(success.outputTokens, 0);
 });
 
-integration("出金自查只预取业务主题，完整章节直接交给主模型，知识原文不入快照", async ({ chat, state, pool }) => {
+integration("预检索只使用当轮问题，追问由模型结合历史问答理解", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.preview = [{ ...helpPage, excerpt: "仅本次提供的资料" }];
+  const input = "如何领取周年礼券？";
+  const first = await chat(question(input));
+  const { conversationId } = first.events.at(-1).data;
+  assert.deepEqual(state.preflight, { query: input });
+  assert.match(JSON.stringify(state.models.at(-1).messages), /仅本次提供的资料/);
+  state.preview = [];
+  await chat(question("有时效限制吗？", conversationId));
+  assert.deepEqual(state.preflight, { query: "有时效限制吗？" });
+  const messages = JSON.stringify(state.models.at(-1).messages);
+  assert.match(messages, /如何领取周年礼券/);
+  assert.doesNotMatch(messages, /仅本次提供的资料/);
+});
+
+integration("包含私有标识的混合问题跳过预取，模型仍可查询本人记录和知识库", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.modelTools = [{ name: "get_fund_audit_records", parameters: { type: "withdraw" } }, searchHelp];
+  const reply = await chat(question("帮我查订单 123，同时说明出金审核进度在哪里看"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.equal(state.preflight, undefined);
+  assert.equal(state.clientToolCalls[0].tool, "get_fund_audit_records");
+  assert.equal(state.searches.length, 1);
+});
+
+integration("出金自查本地预取，完整章节直接交给主模型，知识原文不入快照", async ({ chat, state, pool }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.preview = [{ ...helpPage, excerpt: "预取专属片段。请前往审核记录中的出金审核。" }];
   state.answerText = "在审核记录中查看出金审核。";
   const reply = await chat(question("出金怎么这么慢，真让人生气！我自己在哪看审核进度？"));
   assert.equal(reply.events.at(-1).event, "done");
-  assert.equal(state.preflight.query, "出金审核进度");
+  assert.deepEqual(state.preflight, { query: "出金怎么这么慢，真让人生气！我自己在哪看审核进度？" });
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
   assert.match(JSON.stringify(state.models.at(-1).messages), /预取专属片段/);
   assert.doesNotMatch(JSON.stringify(state.models[0]), /预取专属片段/);
@@ -2091,15 +2144,14 @@ integration("出金自查只预取业务主题，完整章节直接交给主模�
   assert.doesNotMatch(JSON.stringify(row.entries), /预取专属片段/);
 });
 
-integration("预取原问题向量仅供第一次搜索使用，保留模型关键词和后续补搜", async ({ chat, state }) => {
+integration("预取未命中时，按模型提炼的关键词搜索和补搜", async ({ chat, state }) => {
   state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
   state.modelTools = [wireSearch, searchHelp];
   const reply = await chat(question(wireQuestion));
   assert.equal(reply.events.at(-1).event, "done");
-  assert.equal(state.preflight.embeddingQuery, wireQuestion);
+  assert.deepEqual(state.preflight, { query: wireQuestion });
   assert.equal(state.searches[0].query, "电汇入金");
-  assert.equal(state.searches[0].embeddingKey, createHash("sha256").update(wireQuestion).digest("hex"));
-  assert.equal(state.searches[1].embeddingKey, undefined);
+  assert.equal(state.searches.length, 2);
 });
 
 integration("预检索不可用保留工具搜索，鉴权拒绝则终止，私有查询不预取", async ({ chat, state }) => {
@@ -2109,9 +2161,8 @@ integration("预检索不可用保留工具搜索，鉴权拒绝则终止，私�
   state.knowledge[tenant] = [{ ...helpPage, excerpt: "按银行要求汇款。" }];
   const reply = await chat(question("在哪里查看电汇入金？"));
   assert.equal(reply.events.at(-1).event, "done");
-  assert.equal(state.preflight.query, "电汇入金");
+  assert.equal(state.preflight.query, "在哪里查看电汇入金？");
   assert.equal(state.searches.length, 1);
-  assert.equal(state.searches[0].embeddingKey, undefined);
   state.previewStatus = 403;
   const denied = await chat(question("在哪里查看电汇入金？"));
   assert.equal(denied.events.at(-1).data.code, "crm_access_denied");

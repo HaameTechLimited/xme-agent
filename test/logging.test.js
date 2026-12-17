@@ -130,7 +130,8 @@ test("chat records BLOCK separately from invalid verdicts and redacts request an
   assert.ok(blocked.includes(guard.request_id) && blocked.includes(guard.conversation_id));
   assert.equal(records.at(-1).status, "blocked");
   assert.equal(records.at(-1).level, "INFO");
-  for (const field of ["startup_ms", "settings_ms", "finish_ms"]) {
+  for (const field of ["startup_ms", "settings_ms", "existing_lookup_ms", "credit_watermark_ms", "begin_transaction_ms",
+    "history_load_ms", "guard_reserve_ms", "finish_ms"]) {
     assert.ok(Number.isInteger(records.at(-1)[field]), field);
   }
   assert.equal(records.at(-1).first_text_ms, undefined);
@@ -214,6 +215,9 @@ test("internal requests propagate the trace and exclude tool query and knowledge
   await withTrace(trace, async () => {
     const subject = { customerId: "private-customer" };
     await api.settings(subject, undefined, "private-question");
+    const summary = traceSummary();
+    assert.ok(summary.crm_access_ms >= 0);
+    assert.ok(summary.saas_runtime_ms >= 0);
     await api.searchKnowledge(subject, { query: "private-question", keywords: ["private-keyword"] });
     await api.readKnowledge(subject, { ref: "knowledge:1", offset: 0, limit: 1200 });
     await api.clientTool(subject, "get_trading_details", { type: "history", accountId: "private-account" });

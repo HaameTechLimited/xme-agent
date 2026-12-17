@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { RequestError } from "./errors.js";
 import { isClientTool, qaTitleHash, resultIds, toolQueryType } from "./tools.js";
-import { beginKnowledge, beginTool, failureFields, log, traceId } from "./logging.js";
+import { beginKnowledge, beginTool, failureFields, log, measurePhase, traceId } from "./logging.js";
 
 const text = (value) => typeof value === "string";
 const amount = (value) => text(value) && /^-?\d{1,20}(?:\.\d{1,18})?$/.test(value);
@@ -144,8 +144,9 @@ export function createUpstreams(config) {
 
     async settings(subject, signal, question, needsRuntime = true) {
       const [local, platform] = await Promise.all([
-        crmAccess(subject, signal, question),
-        Promise.resolve(needsRuntime).then(needed => needed && saas(tenantPath + "/runtime", { signal })),
+        measurePhase("crm_access_ms", () => crmAccess(subject, signal, question)),
+        Promise.resolve(needsRuntime).then(needed => needed &&
+          measurePhase("saas_runtime_ms", () => saas(tenantPath + "/runtime", { signal }))),
       ]);
       if (!(await needsRuntime)) return;
       if (local.enabled === false || platform?.enabled === false) throw new RequestError(403, "agent_disabled");
@@ -187,21 +188,18 @@ export function createUpstreams(config) {
       };
     },
 
-    async preflightKnowledge(subject, query, signal, embeddingQuery) {
+    async preflightKnowledge(subject, query, signal) {
       try {
-        const rows = await knowledge(subject, "preflight", { query, embeddingQuery }, signal);
-        if (rows[0]) return { page: rows[0] };
-        if (embeddingQuery && !rows.error) {
-          return { embeddingKey: createHash("sha256").update(embeddingQuery).digest("hex") };
-        }
+        const rows = await measurePhase("preflight_ms", () => knowledge(subject, "preflight", { query }, signal));
+        return rows[0];
       } catch (error) {
         if (signal.aborted || error.status === 403) throw error;
         // 预取超时或未命中时，保留模型的常规检索路径。
       }
     },
 
-    searchKnowledge(subject, { query, keywords, embeddingKey }, signal) {
-      return knowledge(subject, "search", { query, keywords, embeddingKey, limit: 5 }, signal);
+    searchKnowledge(subject, { query, keywords }, signal) {
+      return knowledge(subject, "search", { query, keywords, limit: 5 }, signal);
     },
 
     readKnowledge(subject, parameters, signal) {

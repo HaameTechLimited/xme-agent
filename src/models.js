@@ -3,7 +3,7 @@ import { createAssistantMessageEventStream, InMemoryCredentialStore, normalizeCo
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { stream, streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { RequestError } from "./errors.js";
-import { beginModel, failureFields, log, recordCharge, recordTokens, traceSummary, withTrace } from "./logging.js";
+import { beginModel, failureFields, log, measurePhase, recordCharge, recordTokens, traceSummary, withTrace } from "./logging.js";
 import { isKnownTool } from "./tools.js";
 import { guardPrompt } from "./prompts.js";
 
@@ -345,7 +345,7 @@ export function createModelRun({ turn, subject, periodId, settings, signal, mode
 
     async startGuard(question, previous) {
       // 提问计数和守卫流水提交后才允许并行推理。
-      const reserved = await reserve(guardModel, "guard", signal);
+      const reserved = await measurePhase("guard_reserve_ms", () => reserve(guardModel, "guard", signal));
       const context = normalizeContext({
         systemPrompt: guardPrompt(settings),
         messages: [{ role: "user", content: JSON.stringify({ previous, current: question }), timestamp: Date.now() }],

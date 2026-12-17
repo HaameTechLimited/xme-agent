@@ -206,47 +206,12 @@ function searchTerms({ query, keywords = [] }) {
   return [...new Set([query, ...keywords].map(word => word.trim()))];
 }
 
-const englishLookup = /^(?:(?:where|how) (?:do|can) i|how to) (?:check|view|track) (.+?)(?: myself)?$/i;
-const englishStatus = /^(?:the )?(?:(?:review )?status of (?:my |the |a )?(withdrawal|deposit)(?: request)?|(?:my )?(withdrawal|deposit)(?: request)? (?:review )?status)$/i;
-const shortTopic = /^(?:(?:出金|提现|充值|入金|内部转账)(?:审核|申请)?(?:记录|进度|状态|要多久|到账时间)|(?:国际)?电汇入金步骤|第三方支付订单|交易历史|持仓订单|限价订单)$/;
-
-// 只发送自助主题。英文仅识别固定的自查意图，产品名中的数字不视为个人标识。
-export function preflightTopic(question) {
-  if (question.length > 120) return;
-  const text = question.trim().replace(/[？?。！!]+$/, "");
-  const english = englishLookup.exec(text);
-  if (english) {
-    const status = englishStatus.exec(english[1]);
-    if (status) return (status[1] ?? status[2]).toLowerCase() === "withdrawal" ? "出金审核进度" : "入金审核进度";
-    return;
-  }
-
-  const upper = text.toUpperCase();
-  const products = upper.match(/KYC|USDT|MT[45]/g) ?? [];
-  if (products.length > 1) return;
-  const [product = ""] = products;
-  const body = upper.replace(product, "").replaceAll(/\s/g, "").replace(/[？?，,。](?:我)?只想自己(?:查|看|查看)$/, "");
-  if (/[A-Z\d@:/]|帮我查|替我查|我的|本人|个人|这笔|那笔|订单号|账号|手机|邮箱|密码|验证码|余额|净值/.test(body)) return;
-  const topics = new Set(body.match(/出金|提现|入金|充值|转账/g));
-  if (topics.size > 1) return;
-  const prefix = /(?:在哪里|在哪儿?|怎么|如何)(?:查看|查询|查|看)?([\p{Script=Han}]{4,24})$/u.exec(body);
-  let topic = prefix?.[1] ?? body.replace(/(?:在哪里|在哪儿?|怎么|如何)?(?:查看|查询|查|看)$/, "");
-  if (!prefix && !shortTopic.test(topic) && !(product && /^(?:入金|出金|审核进度|交易记录)$/.test(topic))) return;
-  if (topics.size && /^(?:审核|申请)(?:进度|状态|记录)$/.test(topic)) topic = [...topics][0] + topic;
-  return product + topic;
-}
-
-// 预取发生在守卫返回之前，仅选取短的公开业务问题，跳过私人查询和标识。
-export function embeddingQuestion(question) {
+// 仅供 CRM 本地预检索。跳过预取不影响模型按需调用工具。
+export function preflightQuery(question) {
   const text = question.trim();
-  if (text.length > 120) return;
-  const english = englishLookup.exec(text.replace(/[?？!。]+$/, ""));
-  if (english && englishStatus.test(english[1])) return text;
-  const body = text.replace(/KYC|USDT|MT[45]/gi, "");
-  if (/[^\p{Script=Han}\s，。？！、,?!]/u.test(body)
-    || /我的|本人|帮我|替我|这笔|那笔|尾号|订单号|账号|姓名|我叫|手机|邮箱|证件|密码|验证码|余额|净值/.test(body)) return;
-  if (/入金|出金|充值|提现|转账|交易|开户|手续费|电汇|审核|支付|钱包|站内信|通知|工单|积分商城|KYC|MT[45]|USDT/i.test(text)
-    && /如何|怎么|哪里|在哪|多久|哪些|流程|步骤|规则|条件|时间|费用|进度|时效|限额|要求|是什么/.test(text)) return text;
+  if (text.length < 4 || text.length > 120) return;
+  if (/@|https?:\/\/|\d{3,}|[a-z0-9_-]{28,}|我的|本人|这笔|帮我查|尾号|密码|验证码|密钥|私钥|\b(?:my|password|otp|token|secret)\b/i.test(text)) return;
+  return text;
 }
 
 function createKnowledgeContext(searchKnowledge, readKnowledge) {
@@ -255,8 +220,10 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
   const reads = new Set();
   const results = [];
   const batches = new Map();
+  const searchesByTerms = new Set();
   const content = (data) => [{ type: "text", text: JSON.stringify(data) }];
-  const error = (code, message) => ({ content: content({ error: code, message }), details: {} });
+  const error = (code, message) => ({ content: content({ error: code, message }),
+    details: { executionStatus: code === "knowledge_not_found" ? "empty" : "validation_failed", errorCode: code } });
 
   return {
     get used() { return !!prefetched || results.length > 0; },
@@ -298,21 +265,31 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
         return error("invalid_ref", "请先使用 search_knowledge 搜索，并使用本轮返回的 ref。");
       }
       let result;
+      let keywordCount;
+      let searchKey;
       if (search) {
-        const [query, ...keywords] = batches.get(callId) ?? searchTerms(parameters);
-        if (!query) return { content: content({ merged: "见本批首次检索结果" }), details: {} };
+        const terms = batches.get(callId) ?? searchTerms(parameters);
+        if (!terms.length) return { content: content({ merged: "见本批首次检索结果" }), details: { executionStatus: "merged" } };
+        keywordCount = terms.length;
+        searchKey = JSON.stringify(terms);
+        if (searchesByTerms.has(searchKey)) {
+          return { content: content({ message: "相同搜索已返回正文，请直接使用或换词补搜。" }),
+            details: { executionStatus: "reused", keywordCount } };
+        }
+        const [query, ...keywords] = terms;
         result = await searchKnowledge({ query, keywords: keywords.length ? keywords : undefined }, signal);
       } else {
         const covered = [prefetched, ...results.flat()].find(page => page?.ref === ref && page.offset <= offset
           && (page.nextOffset === null ? offset < page.offset + page.excerpt.length : page.nextOffset >= offset + limit));
         if (covered) {
           reads.add(ref);
-          return { content: content({ ref, nextOffset: covered.nextOffset, message: "已返回该段正文，请直接使用。" }), details: {} };
+          return { content: content({ ref, nextOffset: covered.nextOffset, message: "已返回该段正文，请直接使用。" }), details: { executionStatus: "reused" } };
         }
         result = await readKnowledge({ ref, offset, limit }, signal);
       }
       if (result.error === "invalid_request") return error(result.error, "请修正关键词或读取范围后重试。");
       if (result.error === "knowledge_not_found") {
+        searchesByTerms.clear();
         candidates.delete(ref);
         reads.delete(ref);
         if (prefetched?.ref === ref) prefetched = undefined;
@@ -324,14 +301,15 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
         return error(result.error, "条目不可用或已超出正文范围，请重新搜索，勿沿用旧内容。");
       }
       if (search) {
-        if (!result.length) return { content: content([]), details: {} };
+        if (!result.length) return { content: content([]), details: { executionStatus: "empty", keywordCount, hitCount: 0 } };
+        searchesByTerms.add(searchKey);
         for (const hit of result) candidates.add(hit.ref);
       } else {
         reads.add(ref);
       }
       // Pi 会话只持有占位，实际片段仅在本轮推理时填入，避免进入压缩摘要。
       const knowledgeIndex = results.push(result) - 1;
-      return { content: content({ temporary: true }), details: { knowledgeIndex } };
+      return { content: content({ temporary: true }), details: { knowledgeIndex, keywordCount, hitCount: search ? result.length : 1 } };
     },
     prepare(context) {
       if (!results.length) return context;
@@ -377,8 +355,6 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
   let currentList;
   let currentSelection;
   const shouldPrefetch = !previous?.carried && !config.tenant.matchedQaRef && followsSelection(context.hint, question);
-  const fetchCurrent = (name, args, sig) => currentList && name === context.hint.listTool && !Object.keys(args).length
-    ? currentList : fetchTool(name, args, sig);
   const read = orderedReads();
   const knowledge = createKnowledgeContext((args, sig) => read(sig, () => searchKnowledge(args, sig)), readKnowledge);
   const available = clientTools.filter(({ name }) => enabled(name));
@@ -391,7 +367,8 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
         const scopedSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
         if (!isClientTool(tool.name)) return await knowledge.execute(tool.name, parameters, scopedSignal, callId);
         usedPrivateData = true;
-        const data = await read(scopedSignal, () => fetchCurrent(tool.name, parameters, scopedSignal));
+        const reused = currentList && tool.name === context.hint.listTool && !Object.keys(parameters).length;
+        const data = await read(scopedSignal, () => reused ? currentList : fetchTool(tool.name, parameters, scopedSignal));
         if (tool.name === TRADING && parameters.accountRef && data?.accountRef !== parameters.accountRef) {
           throw new RequestError(403, "account_access_denied");
         }
@@ -403,7 +380,10 @@ export function createTurnTools({ config, fetchTool, searchKnowledge, readKnowle
         const projection = modelData(tool.name, parameters, data);
         context.record(tool.name, parameters, projection);
         const content = JSON.stringify(projection, tool.name === TRADING ? undefined : maskFundAccount);
-        return { content: [{ type: "text", text: content }], details: {} };
+        const rows = Array.isArray(data) ? data : data?.rows;
+        const hitCount = Array.isArray(rows) ? rows.length : Number(data != null);
+        return { content: [{ type: "text", text: content }],
+          details: { executionStatus: reused ? "reused" : hitCount ? "success" : "empty", hitCount } };
       } catch (error) {
         failure ??= error instanceof RequestError ? error : new RequestError(503, "crm_unavailable");
         throw failure;

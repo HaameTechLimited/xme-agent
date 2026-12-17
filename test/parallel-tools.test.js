@@ -44,3 +44,23 @@ test("同轮 CRM 最多四路并发，先返回的请求释放名额，引用及
   assert.deepEqual(tools.references.flatMap(r => r.ids), ["wallet", "A", "B", "C", "D"]);
   assert.deepEqual(tools.query, { tool: "get_trading_accounts" });
 });
+
+test("本轮仅复用已命中的相同搜索，空结果和失效文档允许重新检索", async () => {
+  const hit = { ref: "knowledge:1", offset: 0, nextOffset: 2, excerpt: "目录" };
+  let calls = 0;
+  const { definitions } = createTurnTools({
+    config, signal: new AbortController().signal,
+    searchKnowledge: async () => ++calls === 1 ? [] : [hit],
+    readKnowledge: async () => ({ error: "knowledge_not_found" }),
+  });
+  const query = { query: "出金", keywords: ["审核记录"] };
+  const run = (name, args) => definitions.find(tool => tool.name === name).execute(name, args);
+  const search = () => run("search_knowledge", query);
+  assert.equal((await search()).details.executionStatus, "empty");
+  assert.equal((await search()).details.hitCount, 1);
+  assert.equal((await search()).details.executionStatus, "reused");
+  assert.equal(calls, 2);
+  await run("read_knowledge", { ref: hit.ref, offset: 2 });
+  await search();
+  assert.equal(calls, 3);
+});

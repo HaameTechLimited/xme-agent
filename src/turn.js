@@ -1,19 +1,19 @@
 import { createModelRun, textOf } from "./models.js";
 import { guardPrevious, openPiSession, prepareHistory } from "./pi-session.js";
 import { addTurnContext, answerPrompt } from "./prompts.js";
-import { createTurnTools, embeddingQuestion, isInbox, preflightTopic } from "./tools.js";
+import { createTurnTools, isInbox, isKnownTool, preflightQuery } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
-import { failureFields, log, measurePhase } from "./logging.js";
+import { failureFields, log, logToolExecution, measurePhase } from "./logging.js";
 
 async function generate({ turn, history, modelRun, router, config, signal, onDelta, onToolCall, onStatus, tools, saveCheckpoint }) {
-  const pi = await openPiSession({
+  const pi = await measurePhase("pi_session_init_ms", async () => openPiSession({
     modelRun,
     modelRuntime: await router.sessionRuntime(),
     history,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
     prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.reasoningQuery, tools.knowledge.prefetched),
-  });
+  }));
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;
   session.agent.finishTurn = async (turn, turnSignal) => {
@@ -22,7 +22,9 @@ async function generate({ turn, history, modelRun, router, config, signal, onDel
   };
   let message;
   const unsubscribe = session.subscribe((event) => {
-    if (event.type === "tool_execution_start") {
+    if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+      logToolExecution(event, isKnownTool(event.toolName) ? event.toolName : "unknown", signal.aborted);
+      if (event.type === "tool_execution_end") return;
       if (event.toolName.endsWith("_knowledge")) onStatus("searching_knowledge");
       else if (["get_wallets", "get_trading_accounts"].includes(event.toolName)) onStatus("querying_accounts");
       else onStatus("querying_records");
@@ -91,7 +93,11 @@ export function createTurnService({ store, upstreams, router }) {
   return {
     async start(subject, input, signal) {
       // 读取 CRM 配置时并行查幂等记录。SaaS 余额需晚于本地扣费水位，重放不请求余额。
-      const lookup = Promise.all([store.existing(subject, input), store.creditWatermark()]);
+      const creditWatermark = () => measurePhase("credit_watermark_ms", () => store.creditWatermark());
+      const lookup = Promise.all([
+        measurePhase("existing_lookup_ms", () => store.existing(subject, input)),
+        creditWatermark(),
+      ]);
       const load = (needed) => measurePhase("settings_ms", () => upstreams.settings(subject, signal, input.message, needed));
       const settings = load(lookup.then(([previous]) => !previous)).catch(error => ({ error }));
       const [previous, watermark] = await lookup;
@@ -103,14 +109,15 @@ export function createTurnService({ store, upstreams, router }) {
       if (config.error) throw config.error;
       const begin = (watermark) => {
         signal.throwIfAborted();
-        return store.begin(subject, input, { availableCredit: config.availableCredit, watermark });
+        return measurePhase("begin_transaction_ms", () =>
+          store.begin(subject, input, { availableCredit: config.availableCredit, watermark }));
       };
       let turn;
       try {
         turn = await begin(watermark);
       } catch (error) {
         if (!error.retryCredit) throw error;
-        const next = await store.creditWatermark();
+        const next = await creditWatermark();
         config = await load(true);
         turn = await begin(next);
       }
@@ -146,18 +153,12 @@ export function createTurnService({ store, upstreams, router }) {
       };
       try {
         const question = turn.question;
-        const history = await prepareHistory(priorEntries, config.tenant.knowledgeEnabled
-          ? (ids) => store.knowledgeTurns(subject, turn.conversationId, ids) : undefined);
-        let embeddingKey;
+        const history = await measurePhase("history_load_ms", () => prepareHistory(priorEntries, config.tenant.knowledgeEnabled
+          ? (ids) => store.knowledgeTurns(subject, turn.conversationId, ids) : undefined));
         const tools = createTurnTools({
           config, signal: workSignal, question, conversationId: turn.conversationId, previous: history.prior?.data,
           fetchTool: (name, args, sig) => upstreams.clientTool(subject, name, args, sig),
-          searchKnowledge: (args, sig) => {
-            // 补搜可能已经换了主题，只有首次搜索使用原问题向量。
-            const key = embeddingKey;
-            embeddingKey = undefined;
-            return upstreams.searchKnowledge(subject, { ...args, embeddingKey: key }, sig);
-          },
+          searchKnowledge: (args, sig) => upstreams.searchKnowledge(subject, args, sig),
           readKnowledge: (args, sig) => upstreams.readKnowledge(subject, args, sig),
         });
         const { decision } = await modelRun.startGuard(question, guardPrevious(history, tools.previousQuery));
@@ -174,17 +175,14 @@ export function createTurnService({ store, upstreams, router }) {
         const produce = async () => {
           if (config.tenant.knowledgeEnabled) {
             const ref = config.tenant.matchedQaRef;
-            if (ref) await prefetch("searching_knowledge", tools.knowledge.loadQa(ref, question, workSignal));
-            else {
-              const embeddingQuery = embeddingQuestion(question);
-              const topic = preflightTopic(question) ?? embeddingQuery;
-              if (topic) {
-                const preview = await prefetch("searching_knowledge",
-                  upstreams.preflightKnowledge(subject, topic, workSignal, embeddingQuery));
-                if (preview?.page) tools.knowledge.usePassage(preview.page);
-                embeddingKey = preview?.embeddingKey;
-              }
+            const query = !ref && preflightQuery(question);
+            if (ref) {
+              await prefetch("searching_knowledge", tools.knowledge.loadQa(ref, question, workSignal));
+            } else if (query) {
+              const page = await prefetch("searching_knowledge", upstreams.preflightKnowledge(subject, query, workSignal));
+              if (page) tools.knowledge.usePassage(page);
             }
+            log.debug({ event: "knowledge.route", route: ref ? "qa" : query ? "preflight" : "skipped" }, "Knowledge route selected");
             log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!ref && !!tools.knowledge.prefetched },
               "Exact QA lookup completed");
           }
