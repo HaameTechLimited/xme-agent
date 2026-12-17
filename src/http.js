@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { RequestError, errorCode } from "./errors.js";
-import { bindTurn, failureFields, log, traceId, traceSummary, withTrace } from "./logging.js";
+import { bindTurn, failureFields, log, measurePhase, traceId, traceSummary, withTrace } from "./logging.js";
 
 const namespace = "/internal/agent";
 const progressPhases = new Set(["searching_knowledge", "querying_accounts", "querying_records", "verifying"]);
@@ -59,10 +59,10 @@ function send(response, event, data) {
   if (!response.destroyed) response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function sendTurn(response, turn) {
+function sendTurn(response, turn, onDelta) {
   const { text = "", code } = turn.result ?? {};
   const remaining = text.slice(turn.streamedLength ?? 0);
-  if (remaining && turn.status !== "blocked") send(response, "delta", { text: remaining });
+  if (remaining && turn.status !== "blocked") onDelta(remaining);
   const event = turn.status === "completed" ? "done" : turn.status === "failed" ? "error" : turn.status;
   send(response, event, { requestId: turn.id, conversationId: turn.conversationId, status: turn.status,
     ...(turn.status === "blocked" ? { message: text } : {}), ...(code ? { code } : {}) });
@@ -91,6 +91,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
 
   async function handle(request, response) {
     const start = performance.now();
+    const textTiming = {};
     const { pathname: path, searchParams } = new URL(request.url, "http://localhost");
     const chat = request.method === "POST" && path === namespace + "/chat";
     response.setHeader("X-Trace-Id", traceId());
@@ -112,7 +113,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
         const input = await readChat(request);
         log.info({ event: "chat.received", client_message_id: input.clientMessageId,
           conversation_id: input.conversationId }, "Chat received");
-        const started = await turns.start(subject, input, signal);
+        const started = await measurePhase("startup_ms", () => turns.start(subject, input, signal));
         bindTurn(started.replay ?? started.turn);
         response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
@@ -124,12 +125,18 @@ export function createHttpServer({ store, turns, gatewayToken }) {
           const onStatus = (phase) => {
             if (request.headers["x-agent-progress"] === "1" && progressPhases.has(phase)) send(response, "status", { phase });
           };
-          const turn = started.replay ?? await turns.run(subject, started, signal, (delta) => {
-            send(response, "delta", { text: delta });
-          }, start + requestTimeoutMs - deliveryReserveMs, onStatus);
-          sendTurn(response, turn);
+          const onDelta = text => {
+            if (response.destroyed) return;
+            send(response, "delta", { text });
+            if (!text.trim()) return;
+            textTiming.last_text_ms = Math.round(performance.now() - start);
+            textTiming.first_text_ms ??= textTiming.last_text_ms;
+          };
+          const turn = started.replay ?? await turns.run(subject, started, signal, onDelta,
+            start + requestTimeoutMs - deliveryReserveMs, onStatus);
+          sendTurn(response, turn, onDelta);
           response.end();
-          const fields = { ...traceSummary(), status: turn.status, replay: Boolean(started.replay),
+          const fields = { ...traceSummary(), ...textTiming, status: turn.status, replay: Boolean(started.replay),
             duration_ms: Math.round(performance.now() - start), error_code: turn.result?.code };
           if (turn.status === "interrupted" || disconnect.signal.aborted) {
             log.warn({ ...fields, event: "chat.interrupted" }, "Chat interrupted");
@@ -159,7 +166,7 @@ export function createHttpServer({ store, turns, gatewayToken }) {
     } catch (error) {
       const code = errorCode(error);
       const status = error instanceof RequestError ? error.status : 503;
-      const fields = { event: chat ? "chat.failed" : "request.failed", ...(chat ? traceSummary() : {}), ...failureFields(error),
+      const fields = { event: chat ? "chat.failed" : "request.failed", ...(chat ? traceSummary() : {}), ...textTiming, ...failureFields(error),
         duration_ms: Math.round(performance.now() - start), http_status: status };
       if (chat && signal.aborted) {
         log.warn({ ...fields, event: "chat.interrupted" }, "Chat interrupted");

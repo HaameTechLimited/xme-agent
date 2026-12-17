@@ -3,7 +3,7 @@ import { guardPrevious, openPiSession, prepareHistory } from "./pi-session.js";
 import { addTurnContext, answerPrompt } from "./prompts.js";
 import { createTurnTools } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
-import { failureFields, log } from "./logging.js";
+import { failureFields, log, measurePhase } from "./logging.js";
 
 async function generate({ turn, history, modelRun, router, config, signal, onDelta, onToolCall, onStatus, tools, saveCheckpoint }) {
   const pi = await openPiSession({
@@ -91,7 +91,7 @@ export function createTurnService({ store, upstreams, router }) {
         await verifyStored(subject, previous.result, signal);
         return { replay: previous };
       }
-      const config = await upstreams.settings(subject, signal, input.message);
+      const config = await measurePhase("settings_ms", () => upstreams.settings(subject, signal, input.message));
       log.info({ event: "runtime.loaded", knowledge_enabled: config.tenant.knowledgeEnabled,
         guard_model: config.guardModel, reasoning_model: config.reasoningModel }, "Runtime loaded");
       log.debug({ event: "runtime.versions", platform_version: config.platform.version,
@@ -204,7 +204,7 @@ export function createTurnService({ store, upstreams, router }) {
         }
         result.text = emitted;
       };
-      const [delivery, settlement] = await Promise.allSettled([deliver(), modelRun.settle()]);
+      const [delivery, settlement] = await Promise.allSettled([deliver(), measurePhase("settlement_ms", () => modelRun.settle())]);
       if (delivery.status === "rejected") failure = delivery.reason;
       if (settlement.status === "rejected") {
         log.error({ event: "accounting.failed", ...failureFields(settlement.reason) }, "Turn settlement failed");
@@ -220,7 +220,8 @@ export function createTurnService({ store, upstreams, router }) {
       }
       const { sessionEntries = checkpoint, ...reply } = result;
       const configVersions = { platform: config.platform.version, tenant: config.tenant.version };
-      if (!await store.finish(turn, status, { ...reply, configVersions }, sessionEntries)) {
+      const finished = await measurePhase("finish_ms", () => store.finish(turn, status, { ...reply, configVersions }, sessionEntries));
+      if (!finished) {
         return { ...turn, status: "interrupted", result: { code: "request_interrupted" } };
       }
       return { ...turn, status, result: reply, streamedLength: emitted.length };

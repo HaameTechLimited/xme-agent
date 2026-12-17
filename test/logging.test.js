@@ -130,13 +130,62 @@ test("chat records BLOCK separately from invalid verdicts and redacts request an
   assert.ok(blocked.includes(guard.request_id) && blocked.includes(guard.conversation_id));
   assert.equal(records.at(-1).status, "blocked");
   assert.equal(records.at(-1).level, "INFO");
+  for (const field of ["startup_ms", "settings_ms", "settlement_ms", "finish_ms"]) {
+    assert.ok(Number.isInteger(records.at(-1)[field]), field);
+  }
+  assert.equal(records.at(-1).first_text_ms, undefined);
+  assert.equal(records.at(-1).last_text_ms, undefined);
   assert.match(await chat(), /guard_unavailable/);
   assert.ok(records.some((item) => item.event === "guard.failed" && item.level === "ERROR"));
   assert.equal(records.at(-1).event, "chat.failed");
   assert.match(await chat(), /agent_unavailable/);
+  assert.ok(records.at(-1).startup_ms >= records.at(-1).settings_ms);
+  assert.equal(records.at(-1).finish_ms, undefined);
   assert.match(records.at(-1).stack_trace, /http\.js:\d+/);
   assert.ok(records.every((item) => item.trace_id === trace));
   assert.doesNotMatch(JSON.stringify(records), /private-/);
+});
+
+test("正文耗时只统计实际写出的非空 delta，包含回放，排除进度和空白", async (t) => {
+  const records = [];
+  const close = configureLogging({}, { write: line => records.push(JSON.parse(line)) });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const turn = { id: randomUUID(), conversationId: randomUUID(), status: "completed", result: { text: "正文" } };
+  const turns = {
+    async start() {
+      now += 10;
+      return records.some(r => r.event === "chat.completed") ? { replay: turn } : { turn };
+    },
+    async run(subject, started, signal, onDelta, deadline, onStatus) {
+      onStatus("verifying");
+      onDelta(" ");
+      now += 3;
+      onDelta("正");
+      now += 4;
+      onDelta("文");
+      now += 5;
+      onDelta("\n");
+      return { ...turn, streamedLength: 2 };
+    },
+  };
+  const server = createHttpServer({ turns, gatewayToken: "test" });
+  const port = await listen(server);
+  t.after(async () => { server.close(); await close(); });
+  const body = JSON.stringify({ clientMessageId: randomUUID(), message: "test" });
+  for (const [first, last, duration] of [[13, 17, 22], [10, 10, 10]]) {
+    const response = await fetch("http://127.0.0.1:" + port + "/internal/agent/chat", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Agent-Progress": "1",
+        Authorization: "Bearer test", "X-Customer-Id": "test" }, body,
+    });
+    assert.match(await response.text(), /event: done/);
+    const summary = records.at(-1);
+    assert.equal(summary.first_text_ms, first);
+    assert.equal(summary.last_text_ms, last);
+    assert.equal(summary.duration_ms, duration);
+    assert.equal(summary.startup_ms, 10);
+  }
+  assert.doesNotMatch(JSON.stringify(records), /正文/);
 });
 
 test("internal requests propagate the trace and exclude tool query and knowledge content", async (t) => {

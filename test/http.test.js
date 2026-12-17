@@ -461,11 +461,17 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
   assert.equal(summary.input_tokens, 50);
   assert.equal(summary.output_tokens, 25);
   assert.equal(summary.charged_credits, 1.4);
+  for (const field of ["settings_ms", "startup_ms", "settlement_ms", "finish_ms", "first_text_ms", "last_text_ms"]) {
+    assert.ok(summary[field] >= 0 && summary[field] <= summary.duration_ms, field);
+  }
+  assert.equal(summary.first_text_ms, summary.last_text_ms);
   await chat(input);
   assert.equal(logs.at(-1).replay, true);
   assert.equal(logs.at(-1).charged_credits, 0);
   assert.equal(logs.at(-1).tool_calls, 0);
   assert.equal(logs.at(-1).verification_calls, 2);
+  assert.equal(logs.at(-1).settlement_ms, undefined);
+  assert.equal(logs.at(-1).finish_ms, undefined);
 });
 
 integration("两个调用方向共用租户库凭据，重启后同时使用轮换值", async ({ get, pool, state, chat, restart }) => {

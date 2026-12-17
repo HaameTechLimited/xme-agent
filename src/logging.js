@@ -55,6 +55,16 @@ export function traceSummary() {
   return { ...context.getStore()?.totals };
 }
 
+export async function measurePhase(field, run) {
+  const totals = context.getStore()?.totals;
+  const start = performance.now();
+  try {
+    return await run();
+  } finally {
+    if (totals) totals[field] = Math.round(performance.now() - start);
+  }
+}
+
 export function beginModel(stage) {
   const totals = context.getStore()?.totals;
   if (totals) return ++totals[stage + "_calls"];
