@@ -207,16 +207,34 @@ function searchTerms({ query, keywords = [] }) {
   return [...new Set([query, ...keywords].map(word => word.trim()))];
 }
 
-// 只为明确的自助问题提取短语。多主题、个人查询和带标识的输入仍交由模型选工具。
+const englishLookup = /^(?:(?:where|how) (?:do|can) i|how to) (?:check|view|track) (.+?)(?: myself)?$/i;
+const englishStatus = /^(?:the )?(?:(?:review )?status of (?:my |the |a )?(withdrawal|deposit)(?: request)?|(?:my )?(withdrawal|deposit)(?: request)? (?:review )?status)$/i;
+const shortTopic = /^(?:(?:出金|提现|充值|入金|内部转账)(?:审核|申请)?(?:记录|进度|状态|要多久|到账时间)|(?:国际)?电汇入金步骤|第三方支付订单|交易历史|持仓订单|限价订单)$/;
+
+// 只发送自助主题。英文仅识别固定的自查意图，产品名中的数字不视为个人标识。
 export function preflightTopic(question) {
-  if (question.length > 120 || /[\d@:/]|帮我查|替我查|我的|本人|订单号|账号|手机|邮箱|密码|验证码/.test(question)) return;
-  const topics = new Set(question.match(/出金|提现|入金|充值|转账/g));
+  if (question.length > 120) return;
+  const text = question.trim().replace(/[？?。！!]+$/, "");
+  const english = englishLookup.exec(text);
+  if (english) {
+    const status = englishStatus.exec(english[1]);
+    if (status) return (status[1] ?? status[2]).toLowerCase() === "withdrawal" ? "出金审核进度" : "入金审核进度";
+    return;
+  }
+
+  const upper = text.toUpperCase();
+  const products = upper.match(/KYC|USDT|MT[45]/g) ?? [];
+  if (products.length > 1) return;
+  const [product = ""] = products;
+  const body = upper.replace(product, "").replaceAll(/\s/g, "").replace(/[？?，,。](?:我)?只想自己(?:查|看|查看)$/, "");
+  if (/[A-Z\d@:/]|帮我查|替我查|我的|本人|个人|这笔|那笔|订单号|账号|手机|邮箱|密码|验证码|余额|净值/.test(body)) return;
+  const topics = new Set(body.match(/出金|提现|入金|充值|转账/g));
   if (topics.size > 1) return;
-  const match = /(?:在哪里|在哪儿?|怎么|如何)(?:查看|查询|查|看)?([\p{Script=Han}]{4,24})[？?。！!]?$/u.exec(question);
-  if (!match) return;
-  const topic = match[1];
-  if (topics.size === 1 && /^(?:审核|申请)(?:进度|状态|记录)$/.test(topic)) return [...topics][0] + topic;
-  return topic;
+  const prefix = /(?:在哪里|在哪儿?|怎么|如何)(?:查看|查询|查|看)?([\p{Script=Han}]{4,24})$/u.exec(body);
+  let topic = prefix?.[1] ?? body.replace(/(?:在哪里|在哪儿?|怎么|如何)?(?:查看|查询|查|看)$/, "");
+  if (!prefix && !shortTopic.test(topic) && !(product && /^(?:入金|出金|审核进度|交易记录)$/.test(topic))) return;
+  if (topics.size && /^(?:审核|申请)(?:进度|状态|记录)$/.test(topic)) topic = [...topics][0] + topic;
+  return product + topic;
 }
 
 function createKnowledgeContext(searchKnowledge, readKnowledge) {
