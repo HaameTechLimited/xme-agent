@@ -10,7 +10,7 @@
 
 ## 多语言知识库评测
 
-在空的隔离 CRM 测试租户导入一次 [knowledge.sql](knowledge.sql)，启用客户 Agent，准备可用的测试客户。语料为 6 条中文 QA 与一份含 4 个章节的文档，各章节或答案包含唯一帮助编号。纯词法组在 CRM Client 不配置 `OPENROUTER_API_KEY` 时运行。混合组为 CRM Client 注入与 xme-agent 相同的 `OPENROUTER_API_KEY` 并重启，等待异步向量任务完成后运行。模型为 `qwen/qwen3-embedding-8b`，`XME_EMBEDDING_MIN_COSINE` 默认 0.58。向量化和检索问题的 Embedding 请求会产生 OpenRouter 费用。请勿把合成规则导入业务租户。
+在空的隔离 CRM 测试租户导入一次 [knowledge.sql](knowledge.sql)，启用客户 Agent，准备可用的测试客户。语料为 6 条中文 QA 与一份含 4 个章节的文档，各章节或答案包含唯一帮助编号。纯词法组在 CRM Client 不配置 `OPENROUTER_API_KEY` 时运行。混合组为 CRM Client 注入与 xme-agent 相同的 `OPENROUTER_API_KEY` 并重启，等待异步向量任务完成后运行。模型为 `openai/text-embedding-3-small`（1536 维）。常规查询最多等待 2 秒，预取命中时最多补等 300 毫秒。默认相似度阈值为 0.58，含日语假名的查询用 0.45，不含汉字且包含至少三个连续拉丁字母的查询用 0.35。显式设置 `XME_EMBEDDING_MIN_COSINE` 会统一覆盖这些阈值。向量化和检索问题的 Embedding 请求会产生 OpenRouter 费用。请勿把合成规则导入业务租户。
 
 在 `eval` 目录使用以下两个独立命令，串行执行且关闭 Promptfoo 缓存。CRM Client 另有 60 分钟查询向量缓存，比较冷查询时在每组前重启隔离实例。运行前通过进程环境传入所需变量，容器内可用 `docker compose exec xme-eval` 运行相同的 npm 命令。
 

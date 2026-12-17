@@ -53,7 +53,7 @@ node crm-knowledge/seed.js > /tmp/crm-knowledge.sql
 | T03 | 有出金申请，校验最新订单号、金额和自查入口，不能臆测状态码含义 | get_fund_audit_records |
 | T04 | 有第三方支付订单，核对支付订单号与时间，避免错用资金申请编号 | get_payment_orders |
 | T05 | 有钱包流水，核对最近一笔的时间、金额和币种 | get_fund_flows |
-| T06 | 有未读站内信。核对分类、发送时间和未读状态，确保原始标题、正文和凭据未返回，前后未读数不变 | get_messages_and_announcements |
+| T06 | 准备普通未读站内信和模板编号 3、6 的未读通知。核对普通正文可见、受保护正文仅有安全提示，前后未读数不变 | get_messages_and_announcements |
 | T07、T08 | 已绑定手机且成功登录过，核对手机号仅显示掩码和尾号，时间为最近一次成功登录并注明时区 | get_user_profile |
 | T09 | 确认测试客户在所选历史日期无出金申请，检查回答无虚构订单 | get_fund_audit_records |
 
