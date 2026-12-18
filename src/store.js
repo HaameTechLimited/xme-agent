@@ -38,9 +38,13 @@ export class AgentStore {
   }
 
   async ready() {
-    await rows(this.pool, "SELECT conversation_id FROM xme_agent_conversation LIMIT 0");
-    await rows(this.pool, "SELECT attempt_id FROM xme_agent_model_attempt LIMIT 0");
-    await rows(this.pool, "SELECT conversation_id FROM xme_agent_pi_session LIMIT 0");
+    await this.pool.query(`
+      SELECT c.conversation_id, a.attempt_id, p.conversation_id
+      FROM xme_agent_conversation c
+      CROSS JOIN xme_agent_model_attempt a
+      CROSS JOIN xme_agent_pi_session p
+      LIMIT 0
+    `);
   }
 
   async internalConfig() {
