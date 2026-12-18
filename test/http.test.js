@@ -761,7 +761,8 @@ integration("私有追问只按本轮重新获取的账户列表选择，重启�
     assert.deepEqual(body.messages[0], state.models[1].messages[0]);
     assert.deepEqual(body.tools, state.models[1].tools);
     const user = body.messages.findLast(({ role }) => role === "user");
-    assert.equal(user.content.length, 2);
+    assert.equal(user.content.length, 3);
+    assert.match(user.content[2].text, /本轮当前时间（UTC）/);
     assert.equal(user.content[0].text, "它最近的资金流水呢？");
     assert.match(user.content[1].text, /"listTool":"get_trading_accounts"/);
   }
@@ -1518,11 +1519,14 @@ integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解�
   assert.deepEqual(guardInput(guard), { previous: { question: wireQuestion, reply: wireAnswer }, current: followup });
   assert.doesNotMatch(JSON.stringify(guard), /旧预览材料|knowledge:1|reasoning\.encrypted/);
   assert(!JSON.stringify(guard).includes(requestId));
+  const time = initial.messages.at(-1).content.at(-1);
+  assert.match(time.text, /本轮当前时间（UTC）/);
   assert.deepEqual(initial.messages.slice(1), [
     { role: "user", content: wireQuestion }, { role: "assistant", content: wireAnswer },
-    { role: "user", content: [{ type: "text", text: followup }] },
+    { role: "user", content: [{ type: "text", text: followup }, time] },
   ]);
   for (const request of [initial, afterSearch, afterRead]) {
+    assert.deepEqual(request.messages.findLast(m => m.role === "user").content.at(-1), time);
     assert.equal(request.messages.filter(m => m.content === wireAnswer).length, 1);
     assert.doesNotMatch(JSON.stringify(request), /旧预览材料/);
     assert(!JSON.stringify(request).includes(requestId));
@@ -1536,8 +1540,9 @@ integration("知识库追问按原顺序恢复电汇步骤，重启后仍能解�
   assert.deepEqual(guardInput(state.models.at(-2)), {
     previous: { question: followup, reply: state.answerText }, current: "那第三步呢？",
   });
-  assert.deepEqual(state.models.at(-1).messages.slice(1).map(m => m.content),
-    [wireQuestion, wireAnswer, followup, state.answerText, [{ type: "text", text: "那第三步呢？" }]]);
+  assert.deepEqual(state.models.at(-1).messages.slice(1, -1).map(m => m.content),
+    [wireQuestion, wireAnswer, followup, state.answerText]);
+  assert.equal(state.models.at(-1).messages.at(-1).content[0].text, "那第三步呢？");
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /旧预览材料|新版指南|新正文只应当轮可见|knowledge:1/);
   state.answerText = "好的。";
   for (const text of ["等我看一下", "看到了", "我还有个问题", "第一步怎么操作？"]) {

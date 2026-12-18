@@ -171,6 +171,7 @@ export function createUpstreams(config) {
       }
       return {
         periodId: credit.periodId,
+        crmTime: local.crmTime,
         availableCredit: credit.available,
         guardModel: platform.guardModel,
         reasoningModel: platform.reasoningModel,

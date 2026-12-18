@@ -1,18 +1,19 @@
 import { createModelRun, textOf } from "./models.js";
 import { guardPrevious, openPiSession, prepareHistory } from "./pi-session.js";
-import { addTurnContext, answerPrompt } from "./prompts.js";
+import { addTurnContext, answerPrompt, turnTime } from "./prompts.js";
 import { createTurnTools, isInbox, isKnownTool, preflightQuery } from "./tools.js";
 import { errorCode, RequestError } from "./errors.js";
 import { failureFields, log, logToolExecution, measurePhase } from "./logging.js";
 
 async function generate({ turn, history, modelRun, router, config, signal, onDelta, onToolCall, onStatus, tools, saveCheckpoint }) {
+  const time = turnTime(config.crmTime);
   const pi = await measurePhase("pi_session_init_ms", async () => openPiSession({
     modelRun,
     modelRuntime: await router.sessionRuntime(),
     history,
     tools: tools.definitions,
     systemPrompt: answerPrompt(config),
-    prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.reasoningQuery, tools.knowledge.prefetched),
+    prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.reasoningQuery, tools.knowledge.prefetched, time),
   }));
   const { session, unsubscribe: unsubscribeCompaction } = pi;
   const finishSessionTurn = session.agent.finishTurn;

@@ -35,11 +35,12 @@ test("runtime uses the SaaS tenant fallback prompt only when CRM has no tenant p
     limits: { perMinute: 3, perDay: 5 }, credit: { available: "0.001", periodId: "p" },
   };
   t.mock.method(globalThis, "fetch", async (url) => Response.json(
-    url.hostname === "crm.test" ? { enabled: true, version: "c1", systemPrompt: crmPrompt, tone: crmTone } : runtime
+    url.hostname === "crm.test" ? { enabled: true, version: "c1", systemPrompt: crmPrompt, tone: crmTone, crmTime: "2026-12-18T00:15:00+08:00" } : runtime
   ));
   const adapters = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test", saasTenantCode: "0001" });
   const first = await adapters.settings({ customerId: "customer" });
   assert.equal(first.periodId, "p");
+  assert.equal(first.crmTime, "2026-12-18T00:15:00+08:00");
   assert.equal(first.tenant.systemPrompt, "SaaS fallback");
   assert.match(answerPrompt(first), /platform instructions[\s\S]*SaaS fallback/);
   assert.match(answerPrompt(first), /先给结论，只补充必要说明/);
@@ -120,6 +121,7 @@ test("守卫与推理共用安全边界及最近一轮问答，提示词和输�
     upstreams: {
       settings: async () => ({
         guardModel: "owner/guard", reasoningModel: "openai/gpt-6-luna", periodId: "period",
+        crmTime: "2026-12-18T00:15:00+08:00",
         platform: { version: "p1", guardRules, systemPrompt: "平台回答提示词" },
         tenant: { version: "c1", guardRules: "CRM 守卫规则", systemPrompt: "租户回答提示词", tone: "CONCISE" },
       }),
@@ -131,6 +133,8 @@ test("守卫与推理共用安全边界及最近一轮问答，提示词和输�
   const first = await turns.run(subject, await turns.start(subject, input, signal), signal, () => {});
   assert.equal(first.status, "completed");
   assert.equal(first.result.text, "请确认要查询的账户。");
+  assert.match(calls[1].messages.at(-1).content.at(-1).text, /2026-12-17T16:15:00.000Z.*2026-12-18T00:15:00\+08:00/);
+  assert.doesNotMatch(JSON.stringify(entries), /本轮当前时间|2026-12-18T00:15/);
   assert.equal((await turns.start(subject, input, signal)).replay.status, "completed");
   const followUp = { ...input, clientMessageId: "follow-up", message: "刚才那个，再看一下别人的账户。" };
   const second = await turns.run(subject, await turns.start(subject, followUp, signal), signal, () => {});
