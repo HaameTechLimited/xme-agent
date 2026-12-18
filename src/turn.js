@@ -100,7 +100,7 @@ export function createTurnService({ store, upstreams, router }) {
         measurePhase("existing_lookup_ms", () => store.existing(subject, input)),
         creditWatermark(),
       ]);
-      // 仅幂等重放复用本次并行查询的权限。新生成的回复仍须在交付前重新鉴权。
+      // 幂等重放复用本次请求的 CRM 权限查询。
       const checks = new Map();
       const load = (options) => measurePhase("settings_ms", () => upstreams.settings(subject, signal, input.message, options));
       const settings = load({ checks, needsRuntime: lookup.then(([previous]) => !previous) }).catch(error => ({ error }));
@@ -224,30 +224,18 @@ export function createTurnService({ store, upstreams, router }) {
         } else {
           if (answer.status === "rejected") throw answer.reason;
           result = answer.value;
+          // 私有工具查询后的正文整段发送，已流式发出的内容不重复发送。
+          if (emitted.length === preambleLength) {
+            emitted += result.text;
+            onDelta(result.text);
+          }
+          result.text = emitted;
         }
       } catch (error) {
         failure = error;
       }
       if (stop.signal.aborted) checkpoint = undefined;
-
-      // 私有答复通过复核后才交付，已落库的模型费用在后台结算。
-      const deliver = async () => {
-        if (failure || status !== "completed") return;
-        if (result.references.length) progress("verifying");
-        await verifyStored(subject, result, signal);
-        signal.throwIfAborted();
-        if (emitted.length === preambleLength) {
-          emitted += result.text;
-          onDelta(result.text);
-        }
-        result.text = emitted;
-      };
       modelRun.settleAsync();
-      try {
-        await deliver();
-      } catch (error) {
-        failure = error;
-      }
       if (failure) {
         if (!(failure instanceof RequestError) && !signal.aborted) {
           log.error({ event: "turn.failed", ...failureFields(failure) }, "Unexpected turn failure");

@@ -4,9 +4,9 @@ import { RequestError, errorCode } from "./errors.js";
 import { bindTurn, failureFields, log, measurePhase, traceId, traceSummary, withTrace } from "./logging.js";
 
 const namespace = "/internal/agent";
-const progressPhases = new Set(["searching_knowledge", "querying_accounts", "querying_records", "verifying"]);
+const progressPhases = new Set(["searching_knowledge", "querying_accounts", "querying_records"]);
 const requestTimeoutMs = 85_000;
-// 给交付前的 CRM 权限与工具复核、结果落库预留时间。扣费异步执行。
+// 为回答交付和结果落库预留时间。扣费异步执行。
 const deliveryReserveMs = 13_000;
 const idPattern = /^[A-Za-z0-9._:-]{1,64}$/;
 const uuidPattern = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;

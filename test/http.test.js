@@ -102,7 +102,7 @@ async function fixture(t) {
   const state = {
     crmToken: serviceSecret,
     sessionIds: [],
-    models: [], lookups: [], clientToolCalls: [], charges: new Map(), chargeCalls: [], available: 10, runtimeReads: 0, removeAfterFirstLookup: false,
+    models: [], lookups: [], clientToolCalls: [], accessReads: 0, charges: new Map(), chargeCalls: [], available: 10, runtimeReads: 0,
     routerFailure: null, guardReply: '{"verdict":"ALLOW"}', rejectChargeStage: null, waitOnGuard: null,
     tenantSettings: {}, platformSettings: {}, knowledge: {}, searches: [], reads: [], saasPaths: [], usageEvents: [],
   };
@@ -137,6 +137,7 @@ async function fixture(t) {
       }
       if (url.pathname === "/internal/xme/access") {
         assert.equal(request.headers.authorization, `Bearer ${state.crmToken}`);
+        state.accessReads++;
         state.qaHash = request.headers["x-xme-qa-sha256"];
         return json(response, state.tenantSettings[request.headers["x-tenant-code"]] ?? crmSettings);
       }
@@ -188,7 +189,6 @@ async function fixture(t) {
           }];
           return json(response, { rows, total: rows.length, pageNum: 1, pageSize: 20, hasMore: false });
         }
-        if (state.removeAfterFirstLookup && state.lookups.length > 1) return json(response, []);
         if (tool === "get_wallets") return json(response, state.wallets ?? [{ id: "wallet-1", currency: "USD", balance: "1250.00" }]);
         if (!url.searchParams.has("accountRef")) return json(response, accounts);
         const account = accounts.find(({ accountRef }) => accountRef === url.searchParams.get("accountRef"));
@@ -395,7 +395,7 @@ test("主模型截断时保留已发送片段，标记中断且只按实际回�
   assert.equal(Number(receipt.amountUsd), 0.001);
 });
 
-integration("私有回答截断时不下发未复核文字，也不污染上一轮快照", async ({ chat, state, runtime }) => {
+integration("私有回答截断时不下发截断的正文，也不污染上一轮快照", async ({ chat, state, runtime }) => {
   const initial = await chat(question("帮助页面在哪？"));
   const { conversationId } = initial.events.at(-1).data;
   const before = await runtime.store.piSession(conversationId);
@@ -470,7 +470,7 @@ test("Pi 校验失败、合并搜索与命中正文复用可区分，不记录�
   assert.ok(executions.every(r => r.duration_ms >= 0 && r.round >= 1));
 });
 
-test("同一 trace 记录模型决策、工具、知识、复核和已确认费用，重放不重复计算", async (t) => {
+test("新回答不复查业务工具，重放复核权限且不重复计费", async (t) => {
   const { state, chat } = await fixture(t);
   const logs = captureTrace(t);
   state.modelTools = [listAccounts, accountDetail, searchHelp];
@@ -487,10 +487,10 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
     [[1, "tool_call"], [2, "tool_call"], [3, "tool_call"], [4, "final_answer"]]);
   assert.deepEqual(all("model.completed")[0].selected_tools, ["get_trading_accounts"]);
   assert.equal(all("knowledge.searched")[0].hits, 1);
-  assert.equal(all("tool.started").length, 4);
-  assert.equal(all("tool.completed").filter((item) => item.verification).length, 2);
+  assert.equal(all("tool.started").length, 2);
+  assert.equal(all("tool.completed").filter((item) => item.verification).length, 0);
   assert.equal(all("tool.completed")[0].result_count, 1);
-  assert.equal(all("delivery.verified").length, 1);
+  assert.equal(all("delivery.verified").length, 0);
   const summary = all("chat.completed")[0];
   assert.equal(summary.event, "chat.completed");
   assert.equal(summary.guard_calls, 1);
@@ -499,7 +499,7 @@ test("同一 trace 记录模型决策、工具、知识、复核和已确认费�
   assert.equal(summary.knowledge_searches, 1);
   assert.equal(summary.knowledge_preflights, 1);
   assert.equal(summary.knowledge_reads, 0);
-  assert.equal(summary.verification_calls, 2);
+  assert.equal(summary.verification_calls, 0);
   assert.equal(summary.input_tokens, 50);
   assert.equal(summary.output_tokens, 25);
   assert.equal(all("credit.settled")[0].charged_credits, 1.4);
@@ -669,7 +669,8 @@ integration("交易账户余额由主模型查询并结算，重送不重复扣�
   assert.deepEqual(first.events.slice(0, -1), [{ event: "delta", data: { text } }]);
   const sequence = [guardModel, reasoningModel, reasoningModel, reasoningModel];
   assert.deepEqual(modelNames(state), sequence);
-  assert.deepEqual(state.clientToolCalls.slice(0, 2), state.modelTools.map(({ name, parameters }) => ({
+  assert.equal(state.accessReads, 1);
+  assert.deepEqual(state.clientToolCalls, state.modelTools.map(({ name, parameters }) => ({
     tool: name, parameters, customer,
   })));
   const detail = state.models.at(-1).messages.findLast(({ role }) => role === "tool");
@@ -770,12 +771,12 @@ integration("私有追问只按本轮重新获取的账户列表选择，重启�
   assert.equal(state.models.length - count, 3);
   assert.match(initial, /account-1/);
   const used = state.clientToolCalls.filter(({ tool }) => tool === "get_fund_flows");
-  assert.deepEqual(used.map(({ parameters }) => parameters.accountId), ["account-1", "account-1"]);
+  assert.deepEqual(used.map(({ parameters }) => parameters.accountId), ["account-1"]);
 
   // 撤权后只剩一个相同尾号的对象，不得误认成原来的账户。
   state.accounts = state.accounts.slice(0, 1);
   await chat(question("再查一次", conversationId));
-  assert.equal(state.clientToolCalls.filter(({ tool }) => tool === "get_fund_flows").length, 2);
+  assert.equal(state.clientToolCalls.filter(({ tool }) => tool === "get_fund_flows").length, 1);
   const current = state.models.at(-1).messages.at(-1);
   assert.equal(current.role, "tool");
   assert.deepEqual(JSON.parse(current.content), state.accounts);
@@ -829,9 +830,8 @@ integration("余额查询和提现诉求完整交给主模型，只调用钱包�
   const reply = await chat(input);
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel, reasoningModel]);
   assert.ok(JSON.stringify(state.models[1].messages.at(-1).content).includes(input.message));
-  assert.deepEqual(state.clientToolCalls, Array.from({ length: 2 }, () => ({
-    tool: "get_wallets", parameters: {}, customer,
-  })));
+  assert.deepEqual(state.clientToolCalls, [{ tool: "get_wallets", parameters: {}, customer }]);
+  assert.equal(state.accessReads, 1);
   assert.equal(reply.events.at(-1).event, "done");
   assert.deepEqual(reply.events.slice(0, -1), [{ event: "delta", data: { text: state.answerText } }]);
 });
@@ -871,7 +871,7 @@ integration("守卫未决时允许主模型并行完成，但拒绝时丢弃文�
   assert.equal(state.chargeCalls.length, 1);
 });
 
-integration("私有查询复核后交付正文和 done，无需等待结算，未结算费用占用额度", async ({ openChat, state, runtime }) => {
+integration("私有查询直接交付正文和 done，无需等待结算，未结算费用占用额度", async ({ openChat, state, runtime }) => {
   const release = Promise.withResolvers();
   const charge = runtime.upstreams.chargeBatch.bind(runtime.upstreams);
   let settling = false;
@@ -888,9 +888,9 @@ integration("私有查询复核后交付正文和 done，无需等待结算，�
     const reply = events(await response.text());
     assert.ok(settling);
     assert.equal(state.chargeCalls.length, 0);
-    assert.deepEqual(reply.map(e => e.data.phase ?? e.event), ["querying_accounts", "verifying", "delta", "done"]);
+    assert.deepEqual(reply.map(e => e.data.phase ?? e.event), ["querying_accounts", "delta", "done"]);
     assert.equal(deltaText({ events: reply }), state.answerText);
-    assert.equal(state.clientToolCalls.length, 2);
+    assert.equal(state.clientToolCalls.length, 1);
     state.available = 1;
     const next = await openChat(question("新问题"));
     assert.equal(next.status, 409);
@@ -1010,26 +1010,21 @@ integration("零余额在受理前拒绝，已恢复额度时保留工具的业�
   assert.equal(reply.events.at(-1).data.code, "crm_access_denied");
 });
 
-integration("查询途中撤权时不输出余额文本", async ({ chat, state }) => {
-  state.modelTools = [accountDetail];
+integration("工具已返回后撤权，本次仍交付，重放和下一次提问检查当前权限", async ({ chat, state }) => {
+  state.modelTools = (_, round) => {
+    if (round === 0) return accountDetail;
+    state.tenantSettings[tenant] = { ...crmSettings, enabled: false };
+  };
   state.answerText = "余额为 USD 1250.00。";
-  state.removeAfterFirstLookup = true;
-  const reply = await chat(question("查尾号 2048 的交易账户余额"));
-  assert.equal(reply.events.at(-1).data.code, "account_access_denied");
-  assert.equal(state.lookups.length, 2);
-  assert(!reply.events.some(({ event }) => event === "delta"));
-});
-
-integration("过渡文字不绕过账户复核，撤权失败时不泄露余额或误报中断", async ({ chat, state, get }) => {
-  state.modelTools = [{ ...accountDetail, preamble: "我先核对。" }];
-  state.answerText = "余额为 USD 1250.00。";
-  state.removeAfterFirstLookup = true;
-  const reply = await chat(question("查一下余额"));
-  assert.equal(reply.events.at(-1).event, "error");
-  assert.equal(reply.events.at(-1).data.code, "account_access_denied");
-  assert.equal(deltaText(reply), "我先核对。");
-  const history = await (await get(`/internal/agent/conversations/${reply.events.at(-1).data.conversationId}/messages`)).json();
-  assert.equal(history.items.at(-1).text, deltaText(reply));
+  const input = question("查尾号 2048 的交易账户余额");
+  const reply = await chat(input);
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.equal(deltaText(reply), state.answerText);
+  assert.equal(state.accessReads, 1);
+  assert.equal(state.runtimeReads, 1);
+  assert.equal((await chat(input)).status, 403);
+  assert.equal((await chat(question("再查一次"))).status, 403);
+  assert.equal(state.clientToolCalls.length, 1);
 });
 
 integration("模型输出后中断，升级前的待补扣回执仍可按原字段重送且只扣一次", async ({ chat, state, pool, runtime }) => {
@@ -1991,9 +1986,10 @@ integration("默认只注册 Client 八项工具，以当前客户执行并在�
   assert.equal(reply.events.at(-1).event, "done");
   assert.deepEqual(state.models[1].tools.map(({ function: definition }) => definition.name), expectedTools);
   const { conversationId } = reply.events.at(-1).data;
-  assert.deepEqual(state.clientToolCalls, Array.from({ length: 2 }, () => ({
+  assert.deepEqual(state.clientToolCalls, [{
     tool: "get_fund_flows", parameters: { type: "wallet", walletId: "wallet-test", pageNum: "1" }, customer,
-  })));
+  }]);
+  assert.equal(state.accessReads, 1);
   state.hideFlow = true;
   assert.equal((await chat(input)).status, 403);
   const history = await (await get(`/internal/agent/conversations/${conversationId}/messages`)).json();
@@ -2150,6 +2146,7 @@ integration("出金自查本地预取，完整章节直接交给主模型，知�
   assert.match(JSON.stringify(state.models.at(-1).messages), /预取专属片段/);
   assert.doesNotMatch(JSON.stringify(state.models[0]), /预取专属片段/);
   assert.equal(state.searches.length + state.reads.length + state.clientToolCalls.length, 0);
+  assert.equal(state.accessReads, 1);
   const [[row]] = await pool.query("SELECT entries FROM xme_agent_pi_session");
   assert.doesNotMatch(JSON.stringify(row.entries), /预取专属片段/);
 });

@@ -159,7 +159,7 @@ test("正文耗时只统计实际写出的非空 delta，包含回放，排除�
       return records.some(r => r.event === "chat.completed") ? { replay: turn } : { turn };
     },
     async run(subject, started, signal, onDelta, deadline, onStatus) {
-      onStatus("verifying");
+      onStatus("querying_records");
       onDelta(" ");
       now += 3;
       onDelta("正");
