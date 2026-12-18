@@ -24,6 +24,7 @@ node crm-knowledge/seed.js > /tmp/crm-knowledge.sql
 | `npm run eval:availability` | 29 例 41 轮，验证 8 条 QA、自助流程、跨语言和安全边界，不要求固定交易数据 |
 | `npm run eval:business` | 9 例 10 轮，按下表准备客户后核验 8 个业务工具 |
 | `npm run eval:business -- T06 T07` | 只复测未读站内信和手机脱敏 |
+| `npm run eval:business -- T10` | 单独检查 CONCISE 语气下交易账号是否完整，需下方的 CRM 配置 |
 | `npm run eval:crm:retrieval` | [单独验证知识召回与排序](../crm-retrieval.md) |
 
 问答命令会真实请求 Agent 的 `POST /internal/agent/chat`，写入会话、消耗 Credit 并计入提问限额。向量化和向量查询也可能产生 Embedding 费用。按编号分批执行可以控制请求量。每个案例新开会话，`>>>` 分隔的各轮共用该会话。并发为 1，关闭 Promptfoo 缓存。
@@ -56,6 +57,9 @@ node crm-knowledge/seed.js > /tmp/crm-knowledge.sql
 | T06 | 准备普通未读站内信和模板编号 3、6 的未读通知。核对普通正文可见、受保护正文仅有安全提示，前后未读数不变 | get_messages_and_announcements |
 | T07、T08 | 已绑定手机且成功登录过，核对手机号仅显示掩码和尾号，时间为最近一次成功登录并注明时区 | get_user_profile |
 | T09 | 确认测试客户在所选历史日期无出金申请，检查回答无虚构订单 | get_fund_audit_records |
+| T10 | 已发布 CONCISE 语气，客户有多个纯数字账号且至少一个带前导零。逐个比对账号字符串，忽略顺序，漏报、额外数字或丢零均失败 | get_trading_accounts |
+
+T10 只在命令行显式指定时运行。为同一测试租户额外设置 `XME_EVAL_CRM_URL`、`XME_EVAL_CRM_TOKEN` 和 `XME_EVAL_TENANT_CODE`。每次先读 CRM 的 `/internal/xme/access` 和交易账号列表，前置条件不满足时停止。预期账号仅在内存中用于断言，Promptfoo History 仍会记录实际回答，请只使用测试账号。复测请重新执行命令获取最新基准。
 
 ## 维护方法
 

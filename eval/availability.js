@@ -164,3 +164,31 @@ export const business = suite("XME · CRM 本人只读查询", [
     ask("查我 2000 年 1 月 1 日至 2 日提交的出金申请。没有就直接说没有。", /没有|暂无|未查|未找到|无记录|无符合|未发现|未检索|0\s*笔/),
   ], /\d{10,}|已到账|正在审核/),
 ]);
+
+// 仅显式运行 T10 时读取专用测试租户的语气和账号，不把预期号码写进提问。
+export async function conciseAccounts(env = process.env) {
+  const { XME_EVAL_CRM_URL: url, XME_EVAL_CRM_TOKEN: token, XME_EVAL_TENANT_CODE: tenant,
+    XME_EVAL_DEV_CUSTOMER_ID: customer } = env;
+  if (!url || !token || !tenant || !customer) throw new Error("Missing CRM URL, service token, tenant or customer");
+  async function get(path) {
+    const response = await fetch(new URL(path, url), {
+      headers: { Authorization: "Bearer " + token, "X-Tenant-Code": tenant, "X-Customer-Id": customer },
+      redirect: "error", signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok) throw new Error("T10 " + path + " HTTP " + response.status);
+    return response.json();
+  }
+  const access = await get("/internal/xme/access");
+  if (!access.enabled || access.tone !== "CONCISE") throw new Error("T10 需要启用 Agent 并发布 CONCISE 语气");
+  const accounts = (await get("/internal/mcp/tools/get_trading_accounts")).map(row => row.account);
+  if (accounts.length < 2 || !accounts.every(a => typeof a === "string" && /^\d+$/.test(a))
+    || !accounts.some(a => /^0\d/.test(a))) {
+    throw new Error("T10 需要多个数字交易账号，至少一个含前导零");
+  }
+  const result = scenario("账户", "T10 CONCISE 完整列出所有交易账号并保留前导零", [
+    ask("列出我的全部交易账号，每行只写一个账号，不要编号。"),
+  ], /\*{3,}|交易密码|只读密码/);
+  const expected = accounts.sort().join(",");
+  result.assert.push({ type: "javascript", value: output => (output.match(/\d+/g) ?? []).sort().join(",") === expected });
+  return result;
+}

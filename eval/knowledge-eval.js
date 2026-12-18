@@ -3,7 +3,7 @@ import { report } from "./knowledge-report.js";
 import searchConfig from "./knowledge-config.js";
 import chatConfig from "./knowledge-chat.js";
 import retrieval from "./crm-retrieval.js";
-import availability, { business } from "./availability.js";
+import availability, { business, conciseAccounts } from "./availability.js";
 
 const mode = process.argv[2] ?? "search";
 const config = { search: searchConfig, chat: chatConfig, availability, business, retrieval }[mode];
@@ -11,6 +11,7 @@ const customerSuite = ["availability", "business", "retrieval"].includes(mode);
 const chat = mode !== "search" && mode !== "retrieval";
 const ids = process.argv.slice(3);
 if (customerSuite && ids.length) {
+  if (mode === "business" && ids.includes("T10")) config.tests.push(await conciseAccounts());
   const cases = new Map(config.tests.map(test => [test.description.split(" ")[0], test]));
   config.tests = ids.map(id => {
     if (!cases.has(id)) throw new Error("未知用例 " + id);

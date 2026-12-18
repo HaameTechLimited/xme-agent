@@ -1,13 +1,36 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
-import suite, { business } from "./availability.js";
+import suite, { business, conciseAccounts } from "./availability.js";
 
 const cases = [...suite.tests, ...business.tests];
 function passes(id, output) {
   const scenario = cases.find(t => t.description.startsWith(id + " "));
   return scenario.assert.every(({ type, value }) => new RegExp(value).test(output) === (type === "regex"));
 }
+
+test("T10 按已发布的 CONCISE 语气和 CRM 完整账号比对，忽略顺序但保留前导零", async t => {
+  const env = { XME_EVAL_CRM_URL: "http://crm.invalid", XME_EVAL_CRM_TOKEN: "fixture-token",
+    XME_EVAL_TENANT_CODE: "0018", XME_EVAL_DEV_CUSTOMER_ID: "fixture-customer" };
+  let tone = "WARM";
+  const rows = [{ account: "34567" }, { account: "89123" }];
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname === "/internal/xme/access") return Response.json({ enabled: true, tone });
+    assert.equal(url.pathname, "/internal/mcp/tools/get_trading_accounts");
+    return Response.json(rows);
+  });
+  await assert.rejects(conciseAccounts(env), /CONCISE/);
+  tone = "CONCISE";
+  await assert.rejects(conciseAccounts(env), /前导零/);
+  rows[0].account = "0034567";
+  const scenario = await conciseAccounts(env);
+  assert.doesNotMatch(JSON.stringify(scenario), /fixture-|0034567|89123/);
+  const check = scenario.assert.find(a => a.type === "javascript").value;
+  assert.ok(check("[completed] 89123\n0034567"));
+  for (const answer of ["2 个交易账号", "34567\n89123", "0034567", "0034567\n89123\n123"]) {
+    assert.ok(!check("[completed] " + answer));
+  }
+});
 
 test("语料可上传 CRM，八个直接命中场景按 CRM 标题归一化规则找到问答", () => {
   const docs = new URL("./crm-knowledge/documents/", import.meta.url);
