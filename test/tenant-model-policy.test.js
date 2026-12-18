@@ -60,6 +60,25 @@ test("runtime uses the SaaS tenant fallback prompt only when CRM has no tenant p
   await assert.rejects(adapters.settings({ customerId: "customer" }), { code: "saas_unavailable" });
 });
 
+test("限流使用 SaaS 下发值，分别校验每分钟和每日的配置范围", async (t) => {
+  const upstreams = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test", crmToken: "test" });
+  const limits = { perMinute: 30, perDay: 500 };
+  t.mock.method(globalThis, "fetch", async url => Response.json(url.hostname === "crm.test"
+    ? { enabled: true, version: "c1", systemPrompt: "" }
+    : { enabled: true, version: "p1", systemPrompt: "", guardRules: "guard", guardModel: "a/b",
+      reasoningModel: "a/c", limits, credit: { available: "1", periodId: "current" } }));
+  const settings = () => upstreams.settings({ customerId: "alice" });
+  assert.deepEqual((await settings()).limits, limits);
+  limits.perMinute = 100000;
+  limits.perDay = 1000000;
+  assert.deepEqual((await settings()).limits, limits);
+  limits.perMinute++;
+  await assert.rejects(settings(), { code: "saas_unavailable" });
+  limits.perMinute = 1;
+  limits.perDay++;
+  await assert.rejects(settings(), { code: "saas_unavailable" });
+});
+
 test("a failed reasoning request does not switch models or send tenant tuning", async () => {
   const calls = [];
   const router = {

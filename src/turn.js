@@ -16,6 +16,7 @@ async function generate({ turn, history, modelRun, router, config, signal, onDel
     prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.reasoningQuery, tools.knowledge.prefetched, time),
   }));
   const { session, unsubscribe: unsubscribeCompaction } = pi;
+  // 保留 Pi 的收尾逻辑。工具发生不可恢复的错误后立即结束，避免模型继续推理并产生费用。
   const finishSessionTurn = session.agent.finishTurn;
   session.agent.finishTurn = async (turn, turnSignal) => {
     const decision = await finishSessionTurn?.(turn, turnSignal);
@@ -99,11 +100,13 @@ export function createTurnService({ store, upstreams, router }) {
         measurePhase("existing_lookup_ms", () => store.existing(subject, input)),
         creditWatermark(),
       ]);
-      const load = (needed) => measurePhase("settings_ms", () => upstreams.settings(subject, signal, input.message, needed));
-      const settings = load(lookup.then(([previous]) => !previous)).catch(error => ({ error }));
+      // 仅幂等重放复用本次并行查询的权限。新生成的回复仍须在交付前重新鉴权。
+      const checks = new Map();
+      const load = (options) => measurePhase("settings_ms", () => upstreams.settings(subject, signal, input.message, options));
+      const settings = load({ checks, needsRuntime: lookup.then(([previous]) => !previous) }).catch(error => ({ error }));
       const [previous, watermark] = await lookup;
       if (previous) {
-        await verifyStored(subject, previous.result, signal);
+        await verifyStored(subject, previous.result, signal, checks);
         return { replay: previous };
       }
       let config = await settings;
@@ -119,7 +122,7 @@ export function createTurnService({ store, upstreams, router }) {
       } catch (error) {
         if (!error.retryCredit) throw error;
         const next = await creditWatermark();
-        config = await load(true);
+        config = await load();
         turn = await begin(next);
       }
       log.info({ event: "runtime.loaded", knowledge_enabled: config.tenant.knowledgeEnabled,

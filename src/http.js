@@ -6,7 +6,7 @@ import { bindTurn, failureFields, log, measurePhase, traceId, traceSummary, with
 const namespace = "/internal/agent";
 const progressPhases = new Set(["searching_knowledge", "querying_accounts", "querying_records", "verifying"]);
 const requestTimeoutMs = 85_000;
-// 预留扣费、CRM 开关和首批工具复核各 4 秒，另留 1 秒完成落库。
+// 给交付前的 CRM 权限与工具复核、结果落库预留时间。扣费异步执行。
 const deliveryReserveMs = 13_000;
 const idPattern = /^[A-Za-z0-9._:-]{1,64}$/;
 const uuidPattern = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;

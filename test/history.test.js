@@ -8,6 +8,28 @@ import { createUpstreams } from "../src/upstreams.js";
 
 const subject = { customerId: "history-owner" };
 
+test("私有回复重放只读一次 CRM 开关，仍逐次验证资源归属且不请求 SaaS", async (t) => {
+  const upstreams = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test", crmToken: "test" });
+  const previous = { result: { references: [{ tool: "get_wallets", parameters: {}, ids: ["w1"] }] } };
+  const store = { existing: async () => previous, creditWatermark: async () => 1 };
+  const turns = createTurnService({ store, upstreams });
+  const calls = [];
+  let enabled = true;
+  let wallets = [{ id: "w1" }];
+  t.mock.method(globalThis, "fetch", async url => {
+    calls.push(url.pathname);
+    return Response.json(url.pathname === "/internal/xme/access" ? { enabled } : wallets);
+  });
+  const replay = () => turns.start(subject, { message: "钱包余额" }, new AbortController().signal);
+  assert.equal((await replay()).replay, previous);
+  assert.deepEqual(calls, ["/internal/xme/access", "/internal/mcp/tools/get_wallets"]);
+  wallets = [];
+  await assert.rejects(replay(), { code: "account_access_denied" });
+  enabled = false;
+  await assert.rejects(replay(), { code: "agent_disabled" });
+  assert.deepEqual(calls.slice(2), ["/internal/xme/access", "/internal/mcp/tools/get_wallets", "/internal/xme/access"]);
+});
+
 test("交付先检查开关，再并发复核最多四项，复用查询仍逐条核对 ID", async (t) => {
   const upstreams = createUpstreams({ crmClientUrl: "http://crm.test", saasUrl: "http://saas.test", crmToken: "test" });
   let enabled = false;

@@ -60,6 +60,7 @@ export function createOpenRouter(baseUrl, apiKey) {
 
     send(model, context, { stage, conversationId, signal, maxTokens, captureGeneration, captureUsage, captureResponse, onChunk }) {
       const guard = stage === "guard";
+      // 仅 Luna 主回答使用优先服务和低延迟路由，守卫与摘要沿用各自的默认服务等级。
       const priority = stage === "reasoning" && model.id === "openai/gpt-6-luna";
       // streamSimple 会自动补上 model.maxTokens，主模型的输出上限交给上游。
       const sendStream = stage === "reasoning" ? stream : streamSimple;

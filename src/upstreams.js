@@ -8,7 +8,7 @@ const amount = (value) => text(value) && /^-?\d{1,20}(?:\.\d{1,18})?$/.test(valu
 const modelId = (value) => text(value) && value.length <= 160 && /^[\w.-]+\/[\w.:-]+$/.test(value);
 const toolNames = (value) => value === undefined || (Array.isArray(value) && value.every(text));
 const policyText = (value) => text(value) && value.length <= 16000;
-const limit = (value) => Number.isSafeInteger(value) && value > 0 && value <= 1000000;
+const limit = (value, max) => Number.isSafeInteger(value) && value > 0 && value <= max;
 const verificationConcurrency = 4;
 
 function createApi(baseUrl, token, errorCode, saasTenantCode, tenantProof) {
@@ -142,9 +142,11 @@ export function createUpstreams(config) {
   return {
     clientTool,
 
-    async settings(subject, signal, question, needsRuntime = true) {
+    async settings(subject, signal, question, { needsRuntime = true, checks } = {}) {
+      const access = measurePhase("crm_access_ms", () => crmAccess(subject, signal, question));
+      checks?.set("access", access);
       const [local, platform] = await Promise.all([
-        measurePhase("crm_access_ms", () => crmAccess(subject, signal, question)),
+        access,
         Promise.resolve(needsRuntime).then(needed => needed &&
           measurePhase("saas_runtime_ms", () => saas(tenantPath + "/runtime", { signal }))),
       ]);
@@ -158,7 +160,7 @@ export function createUpstreams(config) {
           || !policyText(platform.systemPrompt)
           || (platform.tenantPrompt !== undefined && (!text(platform.tenantPrompt) || platform.tenantPrompt.length > 2000))
           || !policyText(platform.guardRules) || !platform.guardRules.trim() || !text(platform.version) || !toolNames(platform.toolNames)
-          || !limit(platform.limits?.perMinute) || !limit(platform.limits?.perDay)) {
+          || !limit(platform.limits?.perMinute, 100_000) || !limit(platform.limits?.perDay, 1_000_000)) {
         throw new RequestError(503, "saas_unavailable");
       }
       const credit = platform.credit;
