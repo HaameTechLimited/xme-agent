@@ -235,7 +235,7 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
       if (page.error || qaTitleHash(page.title) !== qaTitleHash(question)) return;
       this.usePassage(page, "exact_qa");
     },
-    usePassage(page, source = "preflight") {
+    usePassage(page, source = page.source ?? "preflight") {
       prefetched = { ...page, source };
       candidates.add(page.ref);
       reads.add(page.ref);
@@ -303,6 +303,7 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
       if (search) {
         if (!result.length) return { content: content([]), details: { executionStatus: "empty", keywordCount, hitCount: 0 } };
         searchesByTerms.add(searchKey);
+        if (result[0].source === "semantic_qa") reads.add(result[0].ref);
         for (const hit of result) candidates.add(hit.ref);
       } else {
         reads.add(ref);

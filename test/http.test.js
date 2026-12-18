@@ -1639,8 +1639,12 @@ integration("精确命中 QA 时每次提问都先读正文，主模型无需主
   assert.deepEqual(state.reads, [{ tenantCode: tenant, customerId: customer, ref: helpPage.ref, offset: 0, limit: 1200 }]);
   assert.equal(state.searches.length, 0);
   assert.doesNotMatch(JSON.stringify(state.models[0]), /本租户的交易术语定义|knowledge:1/);
-  assert.match(JSON.stringify(state.models[1].messages.at(-1)), /本租户的交易术语定义/);
-  assert.match(state.models[1].messages.at(-1).content[1].text, /"source":"exact_qa"/);
+  const messages = state.models[1].messages;
+  assert.match(messages[0].content, /<standard_qa>/);
+  assert.doesNotMatch(messages[0].content, /本租户的交易术语定义/);
+  assert.deepEqual(JSON.parse(messages.at(-1).content[0].text), {
+    source: "exact_qa", question: "什么是交易？", title: state.page.title, answer: state.page.excerpt, ref: helpPage.ref, nextOffset: null,
+  });
   const [[snapshot]] = await pool.query("SELECT entries FROM xme_agent_pi_session");
   assert.doesNotMatch(JSON.stringify(snapshot), /本租户的交易术语定义|knowledge:1/);
   const [[row]] = await pool.query("SELECT response_payload FROM xme_agent_turn");
@@ -1705,7 +1709,7 @@ integration("精确 QA 可与守卫并行读取，拦截时不输出，停用或
   }
   assert.equal(state.reads.length, 3);
   assert.equal(state.searches.length, 2);
-  assert.doesNotMatch(JSON.stringify(state.models), /已失效的答案/);
+  assert.doesNotMatch(JSON.stringify(state.models), /已失效的答案|<standard_qa>/);
 });
 
 integration("一次检索多个业务词，长文命中的两段直接用于回答，下一轮重新取最新资料", async ({ chat, state, pool }) => {
@@ -2165,11 +2169,42 @@ integration("出金自查本地预取，完整章节直接交给主模型，知�
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
   assert.match(JSON.stringify(state.models.at(-1).messages), /预取专属片段/);
   assert.match(state.models.at(-1).messages.at(-1).content[1].text, /"source":"preflight"/);
+  assert.doesNotMatch(state.models.at(-1).messages[0].content, /<standard_qa>/);
   assert.doesNotMatch(JSON.stringify(state.models[0]), /预取专属片段/);
   assert.equal(state.searches.length + state.reads.length + state.clientToolCalls.length, 0);
   assert.equal(state.accessReads, 1);
   const [[row]] = await pool.query("SELECT entries FROM xme_agent_pi_session");
   assert.doesNotMatch(JSON.stringify(row.entries), /预取专属片段/);
+});
+
+integration("语义 QA 预取保留原问和标准问题，仅本轮按标准答案转述", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  const page = { ...helpPage, source: "semantic_qa", title: "什么是Codex", excerpt: "租户的演示工作区" };
+  state.preview = [page];
+  const reply = await chat(question("Codex是什么？"));
+  const messages = state.models.at(-1).messages;
+  assert.match(messages[0].content, /<standard_qa>/);
+  assert.deepEqual(JSON.parse(messages.at(-1).content[0].text), {
+    source: "semantic_qa", question: "Codex是什么？", title: page.title, answer: page.excerpt, ref: page.ref, nextOffset: null,
+  });
+  assert.equal(state.searches.length + state.reads.length, 0);
+  assert.doesNotMatch(JSON.stringify(state.models[0]), /租户的演示工作区/);
+  state.preview = [];
+  await chat(question("谢谢", reply.events.at(-1).data.conversationId));
+  assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /<standard_qa>|租户的演示工作区/);
+});
+
+integration("工具检索保留语义问答标记，普通结果不升级", async ({ chat, state }) => {
+  state.tenantSettings[tenant] = { ...crmSettings, knowledgeEnabled: true };
+  state.knowledge[tenant] = [
+    { ...helpPage, source: "semantic_qa", title: "出金审核要多久", excerpt: "审核时间以页面为准。" },
+    { ...helpPage, ref: "knowledge:2", excerpt: "到账说明" },
+  ];
+  state.modelTools = [{ name: "search_knowledge", parameters: { query: "出金审核时间" } }];
+  const reply = await chat(question("提现申请要审核多长时间？"));
+  assert.equal(reply.events.at(-1).event, "done");
+  assert.deepEqual(JSON.parse(state.models.at(-1).messages.at(-1).content), state.knowledge[tenant]);
+  assert.equal(state.reads.length, 0);
 });
 
 integration("预取未命中时，按模型提炼的关键词搜索和补搜", async ({ chat, state }) => {

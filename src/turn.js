@@ -12,7 +12,7 @@ async function generate({ turn, history, modelRun, router, config, signal, onDel
     modelRuntime: await router.sessionRuntime(),
     history,
     tools: tools.definitions,
-    systemPrompt: answerPrompt(config),
+    systemPrompt: answerPrompt(config, tools.knowledge.prefetched),
     prepareReasoning: (context) => addTurnContext(tools.knowledge.prepare(context), tools.reasoningQuery, tools.knowledge.prefetched, time),
   }));
   const { session, unsubscribe: unsubscribeCompaction } = pi;
@@ -186,7 +186,7 @@ export function createTurnService({ store, upstreams, router }) {
               const page = await prefetch("searching_knowledge", upstreams.preflightKnowledge(subject, query, workSignal));
               if (page) tools.knowledge.usePassage(page);
             }
-            log.debug({ event: "knowledge.route", route: ref ? "qa" : query ? "preflight" : "skipped" }, "Knowledge route selected");
+            log.debug({ event: "knowledge.route", route: tools.knowledge.prefetched?.source ?? (ref || query ? "miss" : "skipped") }, "Knowledge route selected");
             log.info({ event: "knowledge.qa_checked", matched: !!ref, loaded: !!ref && !!tools.knowledge.prefetched },
               "Exact QA lookup completed");
           }

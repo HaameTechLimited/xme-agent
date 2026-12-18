@@ -113,16 +113,18 @@ export function createUpstreams(config) {
       });
       const rows = search ? result : [result];
       if (!Array.isArray(rows) || rows.length > (preflight ? 1 : 5)) throw new RequestError(503, "knowledge_unavailable");
-      const passages = rows.map(({ ref, title, excerpt, offset, nextOffset }) => {
+      const passages = rows.map(({ ref, title, excerpt, offset, nextOffset, source }, index) => {
         if (!/^knowledge:[1-9]\d*$/.test(ref) || !text(title) || !text(excerpt) || !Number.isInteger(offset)
             || (nextOffset != null && !(Number.isInteger(nextOffset) && nextOffset > offset))
             || (!search && (ref !== body.ref || offset !== body.offset))) {
           throw new RequestError(503, "knowledge_unavailable");
         }
-        return { ref, title: title.slice(0, 200), excerpt: excerpt.slice(0, 1200), offset, nextOffset: nextOffset ?? null };
+        const page = { ref, title: title.slice(0, 200), excerpt: excerpt.slice(0, 1200), offset, nextOffset: nextOffset ?? null };
+        if (search && index === 0 && source === "semantic_qa" && nextOffset == null) page.source = source;
+        return page;
       });
       log.info({ event: preflight ? "knowledge.preflight" : search ? "knowledge.searched" : "knowledge.read", hits: passages.length,
-        keyword_count: search ? 1 + (body.keywords?.length ?? 0) : undefined,
+        keyword_count: search ? 1 + (body.keywords?.length ?? 0) : undefined, semantic_qa: !!passages[0]?.source,
         duration_ms: Math.round(performance.now() - start) }, "Knowledge request completed");
       if (passages.length && log.isLevelEnabled("debug")) {
         log.debug({ event: "knowledge.references", ref_hashes: passages.map(({ ref }) =>

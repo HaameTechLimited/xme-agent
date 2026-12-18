@@ -47,7 +47,8 @@ test("runtime uses the SaaS tenant fallback prompt only when CRM has no tenant p
   assert.match(prompt, /<response_style>\s*先给结论，只补充必要说明/);
   assert.doesNotMatch(prompt, /<knowledge_rules>|XME/);
   const withKnowledge = answerPrompt({ ...first, tenant: { ...first.tenant, knowledgeEnabled: true } });
-  assert.match(withKnowledge, /<knowledge_rules>[\s\S]*exact_qa[\s\S]*preflight[\s\S]*<\/knowledge_rules>/);
+  assert.match(withKnowledge, /<knowledge_rules>[\s\S]*search_knowledge[\s\S]*<\/knowledge_rules>/);
+  assert.doesNotMatch(withKnowledge, /<standard_qa>/);
   assert.equal(first.platform.guardRules, runtime.guardRules);
   assert.equal(first.guardModel, runtime.guardModel);
   assert.equal(first.reasoningModel, runtime.reasoningModel);
