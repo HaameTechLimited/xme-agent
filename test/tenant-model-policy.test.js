@@ -42,8 +42,12 @@ test("runtime uses the SaaS tenant fallback prompt only when CRM has no tenant p
   assert.equal(first.periodId, "p");
   assert.equal(first.crmTime, "2026-12-18T00:15:00+08:00");
   assert.equal(first.tenant.systemPrompt, "SaaS fallback");
-  assert.match(answerPrompt(first), /platform instructions[\s\S]*SaaS fallback/);
-  assert.match(answerPrompt(first), /先给结论，只补充必要说明/);
+  const prompt = answerPrompt(first);
+  assert.match(prompt, /<platform_rules>\s*platform instructions[\s\S]*<tenant_rules>\s*SaaS fallback/);
+  assert.match(prompt, /<response_style>\s*先给结论，只补充必要说明/);
+  assert.doesNotMatch(prompt, /<knowledge_rules>|XME/);
+  const withKnowledge = answerPrompt({ ...first, tenant: { ...first.tenant, knowledgeEnabled: true } });
+  assert.match(withKnowledge, /<knowledge_rules>[\s\S]*exact_qa[\s\S]*preflight[\s\S]*<\/knowledge_rules>/);
   assert.equal(first.platform.guardRules, runtime.guardRules);
   assert.equal(first.guardModel, runtime.guardModel);
   assert.equal(first.reasoningModel, runtime.reasoningModel);

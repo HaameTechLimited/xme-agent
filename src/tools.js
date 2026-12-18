@@ -233,10 +233,10 @@ function createKnowledgeContext(searchKnowledge, readKnowledge) {
       const page = await readKnowledge({ ref, offset: 0, limit: 1200 }, signal);
       // 获取引用与读取之间，运营可能已经修改标题或停用条目。
       if (page.error || qaTitleHash(page.title) !== qaTitleHash(question)) return;
-      this.usePassage(page);
+      this.usePassage(page, "exact_qa");
     },
-    usePassage(page) {
-      prefetched = page;
+    usePassage(page, source = "preflight") {
+      prefetched = { ...page, source };
       candidates.add(page.ref);
       reads.add(page.ref);
     },

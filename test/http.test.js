@@ -1640,6 +1640,7 @@ integration("精确命中 QA 时每次提问都先读正文，主模型无需主
   assert.equal(state.searches.length, 0);
   assert.doesNotMatch(JSON.stringify(state.models[0]), /本租户的交易术语定义|knowledge:1/);
   assert.match(JSON.stringify(state.models[1].messages.at(-1)), /本租户的交易术语定义/);
+  assert.match(state.models[1].messages.at(-1).content[1].text, /"source":"exact_qa"/);
   const [[snapshot]] = await pool.query("SELECT entries FROM xme_agent_pi_session");
   assert.doesNotMatch(JSON.stringify(snapshot), /本租户的交易术语定义|knowledge:1/);
   const [[row]] = await pool.query("SELECT response_payload FROM xme_agent_turn");
@@ -2163,6 +2164,7 @@ integration("出金自查本地预取，完整章节直接交给主模型，知�
   assert.deepEqual(state.preflight, { query: "出金怎么这么慢，真让人生气！我自己在哪看审核进度？" });
   assert.deepEqual(modelNames(state), [guardModel, reasoningModel]);
   assert.match(JSON.stringify(state.models.at(-1).messages), /预取专属片段/);
+  assert.match(state.models.at(-1).messages.at(-1).content[1].text, /"source":"preflight"/);
   assert.doesNotMatch(JSON.stringify(state.models[0]), /预取专属片段/);
   assert.equal(state.searches.length + state.reads.length + state.clientToolCalls.length, 0);
   assert.equal(state.accessReads, 1);
