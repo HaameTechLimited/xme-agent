@@ -1,7 +1,7 @@
 import { createHttpServer } from "./http.js";
 import { once } from "node:events";
 import { createRuntime } from "./runtime.js";
-import { loadEnvironment } from "./environment.js";
+import { loadEnvironment } from "./config/index.js";
 import { startUsageReporting } from "./usage.js";
 import { drainSettlements } from "./models.js";
 import { createTurnService } from "./turn.js";

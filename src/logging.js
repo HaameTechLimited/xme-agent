@@ -1,25 +1,27 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import pino from "pino";
+import { defaults } from "./config/defaults.js";
+import { loadEnvironment, loggingConfig } from "./config/index.js";
 import { errorCode, RequestError } from "./errors.js";
 import { createLogstash } from "./logstash.js";
 
 const context = new AsyncLocalStorage();
 export let log = pino({ enabled: false });
 
-export function configureLogging(env = process.env, output = process.stdout) {
+export function configureLogging(env = loadEnvironment(), output = process.stdout) {
+  const { profile, level, destination } = loggingConfig(env);
   const options = {
-    base: { service: "xme-agent", env: env.APP_ENV || env.NODE_ENV || "local" },
-    level: env.LOG_LEVEL?.trim().toLowerCase() || "info",
+    base: { service: "xme-agent", env: profile },
+    level,
     messageKey: "message",
     timestamp: () => ',"@timestamp":"' + new Date().toISOString() + '"',
     formatters: { level: (level) => ({ level: level.toUpperCase() }) },
   };
   const invalidLevel = options.level !== "silent" && !Object.hasOwn(pino.levels.values, options.level);
-  if (invalidLevel) options.level = "info";
+  if (invalidLevel) options.level = defaults.logLevel;
   const consoleLog = pino(options, output);
-  if (invalidLevel) consoleLog.warn({ event: "logging.invalid_level" }, "Invalid LOG_LEVEL, using info");
-  const destination = env.HCS_LOGSTASH_DESTINATION?.trim();
+  if (invalidLevel) consoleLog.warn({ event: "logging.invalid_level" }, `Invalid LOG_LEVEL, using ${defaults.logLevel}`);
   const collector = destination && createLogstash(destination, consoleLog.warn.bind(consoleLog));
   log = pino({ ...options, mixin() {
     const state = context.getStore();

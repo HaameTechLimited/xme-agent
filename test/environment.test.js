@@ -1,41 +1,70 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadEnvironment } from "../src/environment.js";
+import { databaseOptions, loadEnvironment, loggingConfig, runtimeConfig } from "../src/config/index.js";
 import { createRuntime } from "../src/runtime.js";
 
-test("local startup defaults to dev even on a deployment branch checkout", () => {
+test("本地默认使用 dev，进程变量优先", () => {
   const env = loadEnvironment({ CRM_CLIENT_URL: "http://localhost:8089" });
   assert.equal(env.APP_ENV, "dev");
   assert.equal(env.CRM_CLIENT_URL, "http://localhost:8089");
-  assert.equal(loadEnvironment({ APP_ENV: "dev", GIT_BRANCH: "master" }).APP_ENV, "dev");
+});
+
+const database = {
+  DATABASE_URL: "jdbc:mysql://localhost:3307/crm_test?useSSL=true&allowMultiQueries=true",
+  DATABASE_USERNAME: "test-user",
+  DATABASE_PASSWORD: "a@#:/%?b",
+};
+
+test("共享 JDBC 地址，账号和密码原样传给 mysql2", () => {
+  assert.deepEqual(databaseOptions(...Object.values(database)), {
+    host: "localhost", port: 3307, database: "crm_test", user: "test-user", password: "a@#:/%?b",
+    ssl: { rejectUnauthorized: true },
+  });
+  assert.equal(databaseOptions("mysql://localhost/db", "user", "pwd").port, undefined);
+  assert.throws(() => databaseOptions("mysql://user:pass@localhost/db"), /^Error: Invalid DATABASE_URL$/);
+});
+
+test("任一数据库配置缺失时在连接之前报错", async () => {
+  for (const name of Object.keys(database)) {
+    await assert.rejects(createRuntime({ ...database, [name]: "" }), { message: `Missing ${name}` });
+  }
 });
 
 test("缺少 CRM Client 地址时启动错误指出需要注入的变量", async () => {
-  await assert.rejects(createRuntime({ DATABASE_URL: "mysql://localhost/xme_agent_test" }), {
+  await assert.rejects(createRuntime(database), {
     message: "Missing CRM_CLIENT_URL",
   });
 });
 
-test("each deployment branch selects its own SaaS endpoint", () => {
-  for (const [branch, profile, url] of [
-    ["develop", "test", "https://saas.hcs55.com:38443"],
-    ["release", "staging", "https://saas-staging.hcs55.com"],
-    ["master", "prod", "https://saas-bked.haame.com"],
-  ]) {
-    const env = loadEnvironment({ GIT_BRANCH: branch, NODE_ENV: "production" });
-    assert.equal(env.APP_ENV, profile);
-    assert.equal(env.HCS_SAAS_URL, url);
-    assert.equal(env.CRM_CLIENT_URL, undefined);
-    assert.equal(env.DATABASE_URL, undefined);
+test("部署时只读取注入的环境变量，不加载本地配置", () => {
+  for (const APP_ENV of ["test", "staging", "prod", "production"]) {
+    const env = { APP_ENV, HCS_SAAS_URL: "https://saas.example.org" };
+    assert.deepEqual(loadEnvironment(env), env);
+    assert.deepEqual(loadEnvironment({ APP_ENV }), { APP_ENV });
   }
+  assert.deepEqual(loadEnvironment({ NODE_ENV: "production" }), {
+    NODE_ENV: "production", APP_ENV: "production",
+  });
+  const container = { NODE_ENV: "production", APP_ENV: "dev" };
+  assert.deepEqual(loadEnvironment(container), container);
 });
 
-test("runtime overrides take precedence and local settings stay isolated", () => {
-  for (const APP_ENV of ["prod", "production"]) {
-    assert.equal(loadEnvironment({ APP_ENV, GIT_BRANCH: "develop" }).HCS_SAAS_URL, "https://saas-bked.haame.com");
-  }
-  const env = loadEnvironment({ GIT_BRANCH: "master", APP_ENV: "test" });
-  assert.equal(env.HCS_SAAS_URL, "https://saas.hcs55.com:38443");
-  assert.equal(loadEnvironment({ ...env, HCS_SAAS_URL: "http://localhost" }).HCS_SAAS_URL, "http://localhost");
-  assert.equal(loadEnvironment({ GIT_BRANCH: "feature-xme-ai" }).APP_ENV, "dev");
+test("公共默认值按项覆盖", () => {
+  const env = loadEnvironment({
+    APP_ENV: "test", ...database, CRM_CLIENT_URL: "http://localhost", HCS_SAAS_URL: "https://saas.example.org",
+    HCS_SAAS_XME_AGENT_SERVICE_TOKEN: "test-token", OPENROUTER_API_KEY: "test-key",
+  });
+  const config = runtimeConfig(env);
+  assert.equal(config.port, 8092);
+  assert.equal(config.host, "127.0.0.1");
+  assert.equal(config.routerUrl, "https://openrouter.ai/api/v1");
+  assert.equal(loggingConfig(env).level, "info");
+
+  const override = { ...env, PORT: "9000", LOG_LEVEL: "DEBUG", OPENROUTER_BASE_URL: "http://localhost/api" };
+  assert.equal(runtimeConfig(override).port, 9000);
+  assert.equal(runtimeConfig(override).saasUrl, config.saasUrl);
+  assert.equal(runtimeConfig(override).routerUrl, override.OPENROUTER_BASE_URL);
+  assert.equal(loggingConfig(override).level, "debug");
+  assert.throws(() => runtimeConfig({ ...env, PORT: "65536" }), /Invalid PORT/);
+  assert.throws(() => runtimeConfig({ ...env, HCS_SAAS_URL: undefined }), /Missing HCS_SAAS_URL/);
 });

@@ -54,7 +54,7 @@ test("异步结算在回执落库后发出，停机等待确认，失败保留�
 const url = process.env.XME_TEST_DATABASE_URL;
 test("租户库已知费用按十进制占用，读取余额期间结算的记录触发重读", { skip: !url }, async t => {
   assert.equal(new URL(url).pathname, "/xme_agent_test");
-  const pool = createAgentPool(url);
+  const pool = createAgentPool({ uri: url });
   const db = await pool.getConnection();
   t.after(async () => { db.release(); await pool.end(); });
   const sql = await readFile(new URL("../sql/xme-agent.sql", import.meta.url), "utf8");

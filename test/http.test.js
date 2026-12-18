@@ -90,7 +90,7 @@ function events(text) {
 
 async function fixture(t) {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test", "Requires a dedicated xme_agent_test database");
-  const pool = createAgentPool(databaseUrl);
+  const pool = createAgentPool({ uri: databaseUrl });
   await pool.execute("UPDATE sys_config SET config_value = ? WHERE config_key = ?", [serviceSecret, serviceKey]);
   await pool.execute(`
     INSERT INTO sys_config (config_key, config_value) VALUES ('pay.gateway.app.id', ?)
@@ -541,7 +541,12 @@ integration("两个调用方向共用租户库凭据，重启后同时使用轮�
 });
 
 integration("启动从租户库读取凭据和保留前导零的租户编码", async ({ pool, baseUrl }) => {
-  const environment = { DATABASE_URL: databaseUrl, CRM_CLIENT_URL: baseUrl, HCS_SAAS_URL: baseUrl,
+  const db = new URL(databaseUrl);
+  const environment = {
+    DATABASE_URL: `mysql://${db.host}${db.pathname}${db.search}`,
+    DATABASE_USERNAME: decodeURIComponent(db.username),
+    DATABASE_PASSWORD: decodeURIComponent(db.password),
+    CRM_CLIENT_URL: baseUrl, HCS_SAAS_URL: baseUrl,
     HCS_SAAS_XME_AGENT_SERVICE_TOKEN: "saas-token", OPENROUTER_API_KEY: "test-key", SAAS_TENANT_CODE: "unused-env-tenant" };
   const runtime = await createRuntime(environment);
   try {

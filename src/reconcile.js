@@ -1,5 +1,5 @@
 import { createRuntime } from "./runtime.js";
-import { loadEnvironment } from "./environment.js";
+import { loadEnvironment } from "./config/index.js";
 import { reconcileAttempts } from "./models.js";
 import { configureLogging, failureFields, log } from "./logging.js";
 

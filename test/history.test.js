@@ -88,7 +88,7 @@ test("历史按本次请求合并相同查询，逐条检查可见范围，下�
 const databaseUrl = process.env.XME_TEST_DATABASE_URL;
 test("历史按十轮翻页，同秒新增记录不影响后续页和客户隔离", { skip: !databaseUrl }, async (t) => {
   assert.equal(new URL(databaseUrl).pathname, "/xme_agent_test");
-  const pool = createAgentPool(databaseUrl);
+  const pool = createAgentPool({ uri: databaseUrl });
   const db = await pool.getConnection();
   t.after(async () => {
     await db.rollback();
