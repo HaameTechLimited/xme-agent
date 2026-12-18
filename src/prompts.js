@@ -89,8 +89,11 @@ export function addTurnContext(context, previous, prefetched, time) {
   const user = messages[index];
   let content = typeof user.content === "string" ? [{ type: "text", text: user.content }] : user.content;
   const additions = [];
-  if (previous) additions.push({ type: "text", text: `\n上轮查询线索（JSON）：${JSON.stringify(previous)}` });
-  if (isStandardQa(prefetched)) {
+  const standardQa = isStandardQa(prefetched);
+  if (previous && (!standardQa || previous.currentSelection)) {
+    additions.push({ type: "text", text: `\n上轮查询线索（JSON）：${JSON.stringify(previous)}` });
+  }
+  if (standardQa) {
     const { source, title, excerpt: answer, ref, nextOffset } = prefetched;
     const question = content.map(part => part.text).join("");
     content = [{ type: "text", text: JSON.stringify({ source, question, title, answer, ref, nextOffset }) }];
@@ -99,5 +102,7 @@ export function addTurnContext(context, previous, prefetched, time) {
   }
   additions.push({ type: "text", text: time });
   messages[index] = { ...user, content: [...content, ...additions] };
+  // 标准问答仅转述本题，避免相同正文带入上一题的主体。保留系统规则和本轮工具回执。
+  if (standardQa) return { ...context, messages: messages.filter((m, i) => i >= index || m.role === "system") };
   return { ...context, messages };
 }

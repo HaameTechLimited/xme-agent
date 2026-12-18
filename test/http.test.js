@@ -1656,6 +1656,32 @@ integration("精确命中 QA 时每次提问都先读正文，主模型无需主
   assert.doesNotMatch(JSON.stringify(state.models.at(-1)), /本租户的交易术语定义/);
 });
 
+integration("同会话切换正文相同的标准问答时隔离旧回答，守卫和后续普通追问保留历史", async ({ chat, state }) => {
+  const settings = { ...crmSettings, knowledgeEnabled: true };
+  const page = { ...helpPage, excerpt: "我是 Antigravity，可以协助编程。" };
+  state.tenantSettings[tenant] = { ...settings, matchedQaRef: "knowledge:14" };
+  state.page = { ...page, ref: "knowledge:14", title: "什么是codex" };
+  state.answerText = "现有说明无法确认 Codex 的定义。";
+  const first = await chat(question("什么是codex？"));
+  const { conversationId } = first.events.at(-1).data;
+
+  state.tenantSettings[tenant] = { ...settings, matchedQaRef: "knowledge:15" };
+  state.page = { ...page, ref: "knowledge:15", title: "什么是agy" };
+  state.answerText = "AGY 指 Antigravity。";
+  await chat(question("什么是agy", conversationId));
+  assert.equal(guardInput(state.models.at(-2)).previous.question, "什么是codex？");
+  const messages = state.models.at(-1).messages;
+  assert.deepEqual(messages.map(m => m.role), ["system", "user"]);
+  assert.match(messages[0].content, /<standard_qa>/);
+  assert.doesNotMatch(JSON.stringify(messages), /codex/i);
+  assert.equal(JSON.parse(messages[1].content[0].text).ref, "knowledge:15");
+
+  state.tenantSettings[tenant] = settings;
+  await chat(question("它能做什么？", conversationId));
+  assert.deepEqual(state.models.at(-1).messages.slice(1, -1).map(m => m.content),
+    ["什么是codex？", "现有说明无法确认 Codex 的定义。", "什么是agy", "AGY 指 Antigravity。"]);
+});
+
 integration("守卫放行时预取尚未结束，按实际等待阶段提示 QA 或账户查询", async ({ chat, state, runtime }) => {
   state.modelTools = [listAccounts, accountDetail];
   const first = await chat(question("查尾号 2048 的账户余额"));
