@@ -9,7 +9,7 @@ import { configureLogging } from "../src/logging.js";
 import { createOpenRouter, drainSettlements, reconcileAttempts } from "../src/models.js";
 import { createAgentPool, createRuntime } from "../src/runtime.js";
 import { AgentStore } from "../src/store.js";
-import { reportUsage } from "../src/usage.js";
+import { reportUsage, startUsageReporting } from "../src/usage.js";
 import { createTurnService } from "../src/turn.js";
 import { createUpstreams } from "../src/upstreams.js";
 
@@ -2055,6 +2055,25 @@ integration("知识轮保存安全压缩摘要，下一轮复用摘要", async (
   assert.doesNotMatch(JSON.stringify(state.models.at(-1).messages), /红松入口|青松入口|如何进入帮助页|接着解释入口/);
 });
 
+
+integration("回执提交后自动上报，只在补扫时包含未结束的调用", async ({ state, runtime }) => {
+  const { store, upstreams } = runtime;
+  const stop = startUsageReporting(store, upstreams);
+  try {
+    const info = { requestId: randomUUID(), periodId: "current", stage: "reasoning", modelId: reasoningModel };
+    const id = randomUUID();
+    await store.newAttempt({ ...info, id });
+    await store.newAttempt({ ...info, id: randomUUID() });
+    await store.recordReceipt(id, { outcome: "completed", inputTokens: 12, outputTokens: 6, amountUsd: "0.001" });
+    for (let i = 0; i < 100 && (await store.usageEvents(false)).length; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(state.usageEvents.map(e => [e.eventId, e.outcome]), [[id, "success"]]);
+    assert.deepEqual((await store.usageEvents()).map(e => e.outcome), ["pending"]);
+  } finally {
+    stop();
+  }
+});
 
 integration("流水包含完整回执，提前写入 generation ID 未完成时仍可回复", async ({ state, runtime, chat }) => {
   runtime.store.recordGeneration = () => new Promise(() => {});

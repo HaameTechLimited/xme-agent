@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { AgentStore } from "../src/store.js";
-import { reportUsage } from "../src/usage.js";
+import { reportUsage, startUsageReporting } from "../src/usage.js";
 
 test("就绪检查只发送一条 SQL 并检查三张表", async () => {
   const queries = [];
@@ -13,6 +14,34 @@ test("就绪检查只发送一条 SQL 并检查三张表", async () => {
     assert.ok(queries[0].includes(table));
   }
   assert.match(queries[0], /LIMIT 0/);
+});
+
+test("启动补报，回执落库后合并唤醒，发送中新增的回执不漏报，空闲五分钟兜底", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const store = new AgentStore({ execute: async () => [{ affectedRows: 1 }] });
+  let scans = 0;
+  const busy = Promise.withResolvers();
+  store.usageEvents = async () => ++scans === 2 ? busy.promise : [];
+  const stop = startUsageReporting(store, {});
+  t.after(stop);
+  await setImmediate();
+  t.mock.timers.tick(60_000);
+  assert.equal(scans, 1);
+  await store.recordReceipt("a", {});
+  await store.recordReceipt("b", {});
+  t.mock.timers.tick(1000);
+  assert.equal(scans, 2);
+  await store.recordReceipt("c", {});
+  t.mock.timers.tick(1000);
+  assert.equal(scans, 2);
+  busy.resolve([]);
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal(scans, 3);
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.equal(scans, 4);
 });
 
 test("acknowledges only delivered source versions and retries rejected delivery", async () => {

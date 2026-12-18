@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { RequestError } from "./errors.js";
 import { measurePhase } from "./logging.js";
 
@@ -17,8 +18,9 @@ async function rows(db, sql, params = []) {
   return result;
 }
 
-export class AgentStore {
+export class AgentStore extends EventEmitter {
   constructor(pool) {
+    super();
     this.pool = pool;
   }
 
@@ -284,9 +286,9 @@ export class AgentStore {
     `, [generationId, id]);
   }
 
-  recordReceipt(id, { outcome, inputTokens, outputTokens, amountUsd, latencyMs, generationId,
+  async recordReceipt(id, { outcome, inputTokens, outputTokens, amountUsd, latencyMs, generationId,
     cacheReadTokens, cacheWriteTokens, reasoningTokens }) {
-    return rows(this.pool, `
+    const result = await rows(this.pool, `
       UPDATE xme_agent_model_attempt
       SET outcome = IF(outcome = 'in_progress', ?, outcome),
           generation_id = COALESCE(generation_id, ?),
@@ -298,9 +300,11 @@ export class AgentStore {
       WHERE attempt_id = ?
     `, [outcome, generationId ?? null, inputTokens, outputTokens, cacheReadTokens ?? null,
       cacheWriteTokens ?? null, reasoningTokens ?? null, amountUsd, latencyMs ?? null, id]);
+    if (result.affectedRows) this.emit("usage");
+    return result;
   }
 
-  usageEvents() {
+  usageEvents(includePending = true) {
     return rows(this.pool, `
       SELECT attempt_id AS eventId, request_id AS requestId, generation_id AS generationId,
              stage, model_id AS dimension, usage_revision AS revision,
@@ -310,7 +314,9 @@ export class AgentStore {
              input_tokens AS inputTokens, output_tokens AS outputTokens, latency_ms AS latencyMs,
              cache_read_tokens AS cacheReadTokens, cache_write_tokens AS cacheWriteTokens,
              reasoning_tokens AS reasoningTokens, CAST(amount_usd AS CHAR) AS amountUsd
-      FROM xme_agent_model_attempt WHERE usage_dirty = 1 ORDER BY id LIMIT 100
+      FROM xme_agent_model_attempt WHERE usage_dirty = 1
+        ${includePending ? "" : "AND outcome <> 'in_progress'"}
+      ORDER BY id LIMIT 100
     `);
   }
 
